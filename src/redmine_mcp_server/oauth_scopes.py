@@ -33,7 +33,7 @@ Exclusions:
 """
 
 import os
-from typing import Dict, Optional, Union
+from typing import Dict, Iterable, Optional, Union
 
 from ._env import (
     _is_agile_enabled,
@@ -46,6 +46,7 @@ from ._env import (
     _is_read_only_mode,
     _is_tags_enabled,
 )
+from ._rails_bool import rails_true
 
 # Redmine permissions used by the read-only MCP tools.
 READ_SCOPES: list[str] = [
@@ -431,9 +432,10 @@ def configured_advertised_scopes() -> list[str]:
 #
 # Boundary: this map gates each tool's base permission only. Argument-
 # conditional permissions (manage_subtasks when parent_issue_id changes,
-# set_notes_private via update flags, create_issue_tags/edit_issue_tags
-# for tag_list, plugin permissions for RedmineUP products/contacts/
-# checklists) remain enforced by Redmine's own role and scope checks.
+# create_issue_tags/edit_issue_tags for tag_list, plugin permissions for
+# RedmineUP products/contacts/checklists) remain enforced by Redmine's
+# own role and scope checks. set_notes_private is the exception, added
+# per call by required_scopes_for_call (see _changes_note_privacy).
 #
 # Anti-drift: tests/test_scope_enforcement.py asserts every registered
 # tool is mapped and every enforced scope is advertised.
@@ -677,10 +679,13 @@ def tool_visible(entry: ToolScopeEntry, token_scopes: set) -> bool:
 # Redmine's "add a comment" operation. Redmine gates it on
 # add_issue_notes (Issue#notes_addable?), not edit_issues, so a
 # commenter token must pass and an edit-only token must be denied,
-# mirroring Redmine's own check. Attaching uploads or touching any
-# other field remains a real edit.
+# mirroring Redmine's own check. Attaching uploads, touching any other
+# field, or setting the description through description_edits or
+# description_upload_id remains a real edit: the tool body turns those
+# into a description write after this check has run.
 _NOTES_ONLY_FIELDS = frozenset({"notes", "private_notes"})
 _NOTES_ONLY_SCOPES = frozenset({"add_issue_notes"})
+_UPDATE_WRITE_PARAMS = ("uploads", "description_edits", "description_upload_id")
 
 
 def _is_notes_only_update(arguments: Optional[dict]) -> bool:
@@ -688,9 +693,28 @@ def _is_notes_only_update(arguments: Optional[dict]) -> bool:
     fields = args.get("fields")
     if not isinstance(fields, dict) or not fields:
         return False
-    if args.get("uploads"):
+    if any(args.get(name) is not None for name in _UPDATE_WRITE_PARAMS):
         return False
     return set(fields) <= _NOTES_ONLY_FIELDS
+
+
+# Note privacy: Redmine applies private_notes only for set_notes_private,
+# and in api-key-login mode the key carries the user's whole role, so the
+# token scope is the only thing narrowing it. A private note on an issue
+# update, or any privacy change on a note edit, needs the scope too.
+_NOTE_PRIVACY_SCOPES = frozenset({"set_notes_private"})
+
+
+def _changes_note_privacy(tool_name: str, arguments: Optional[dict]) -> bool:
+    args = arguments or {}
+    if tool_name == "update_redmine_issue":
+        fields = args.get("fields")
+        # Redmine makes the note private whenever Rails casts the value to
+        # true; Python truthiness disagrees for [], {} and 0.0.
+        return isinstance(fields, dict) and rails_true(fields.get("private_notes"))
+    if tool_name == "manage_issue_note" and args.get("action") == "edit":
+        return args.get("private_notes") is not None
+    return False
 
 
 # manage_issue_note edit carve-out (#460): Redmine's Journal#editable_by?
@@ -718,6 +742,18 @@ def required_scopes_for_call(
     requires ``edit_own_issue_notes`` instead of ``edit_issue_notes`` when
     the token holds only the former.
     """
+    required = _base_scopes_for_call(tool_name, entry, arguments, token_scopes)
+    if required is not None and _changes_note_privacy(tool_name, arguments):
+        return required | _NOTE_PRIVACY_SCOPES
+    return required
+
+
+def _base_scopes_for_call(
+    tool_name: str,
+    entry: ToolScopeEntry,
+    arguments: Optional[dict],
+    token_scopes: Optional[set],
+) -> Optional[frozenset]:
     if tool_name == "update_redmine_issue" and _is_notes_only_update(arguments):
         return _NOTES_ONLY_SCOPES
     required = scopes_for_action(entry, arguments)
@@ -730,6 +766,35 @@ def required_scopes_for_call(
     ):
         return _OWN_NOTE_EDIT_SCOPES
     return required
+
+
+# Redmine's OAuth default scopes are its public permissions
+# (config/initializers/30-redmine.rb: default_scopes(*Redmine::AccessControl
+# .public_permissions.map(&:name))), the same three on 6.1 and 7.0. A client
+# that requests no scopes in the oauth modes ends up with exactly these, and
+# then sees only the few tools they allow. A plugin that adds a public
+# permission puts its grant outside this set, so the hint below stays silent.
+REDMINE_DEFAULT_SCOPES = frozenset({"view_project", "search_project", "view_members"})
+_DEFAULT_SCOPE_HINT_MODES = frozenset({"oauth", "oauth-proxy"})
+_DEFAULT_SCOPE_HINT = (
+    "This token has only Redmine's default scopes. If your client did not "
+    "request any scopes, configure it to request the ones this server lists "
+    "in scopes_supported, then sign in again."
+)
+
+
+def default_scope_hint(granted: Iterable[str], auth_mode: str) -> Optional[str]:
+    """Explain a token that holds only Redmine's default scopes, or None.
+
+    Only the oauth modes: in api-key-login a client that requests no scopes is
+    granted the full advertised list, so the explanation would be wrong there.
+    """
+    if auth_mode not in _DEFAULT_SCOPE_HINT_MODES:
+        return None
+    granted_set = set(granted)
+    if granted_set and granted_set <= REDMINE_DEFAULT_SCOPES:
+        return _DEFAULT_SCOPE_HINT
+    return None
 
 
 def tool_visible_for(tool_name: str, entry: ToolScopeEntry, token_scopes: set) -> bool:

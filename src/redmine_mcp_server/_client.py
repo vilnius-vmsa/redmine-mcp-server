@@ -36,7 +36,7 @@ from fastmcp.server.dependencies import (  # noqa: F401 (read via globals())
 from redminelib import Redmine
 from redminelib.engines import SyncEngine
 
-from ._env import get_redmine_timeout
+from ._env import get_redmine_timeout, get_redmine_user_agent
 
 logger = logging.getLogger("redmine_mcp_server")
 
@@ -182,6 +182,18 @@ def _build_requests_config() -> dict:
         if proxies:
             requests_config["proxies"] = proxies
 
+    user_agent = get_redmine_user_agent()
+    if user_agent:
+        # python-redmine and our own sessions setattr() this onto
+        # `session.headers`, which replaces requests' defaults (Accept,
+        # Accept-Encoding, Connection) rather than adding to them: start
+        # from those defaults so only the agent changes.
+        from requests.utils import default_headers
+
+        headers = default_headers()
+        headers["User-Agent"] = user_agent
+        requests_config["headers"] = headers
+
     return requests_config
 
 
@@ -229,18 +241,27 @@ def _new_client(**kwargs) -> Redmine:
     requests_config = _build_requests_config()
     caller_requests = kwargs.pop("requests", None)
     if caller_requests:
-        requests_config = {**requests_config, **caller_requests}
+        merged = {**requests_config, **caller_requests}
+        # The caller's headers (an Authorization header) must not drop the
+        # shared ones (REDMINE_USER_AGENT), nor the other way round.
+        if "headers" in requests_config and "headers" in caller_requests:
+            headers = requests_config["headers"].copy()
+            headers.update(caller_requests["headers"])
+            merged["headers"] = headers
+        requests_config = merged
     if requests_config:
         kwargs["requests"] = requests_config
     return g["Redmine"](g["REDMINE_URL"], engine=TimeoutSyncEngine, **kwargs)
 
 
 def httpx_ssl_kwargs(url: Optional[str] = None) -> dict:
-    """Return `verify`/`cert` kwargs for an httpx client talking to Redmine.
+    """Return `verify`/`cert`/`headers` kwargs for an httpx client talking to Redmine.
 
     httpx defaults to full verification and knows nothing about
     REDMINE_SSL_VERIFY / REDMINE_SSL_CERT, so every httpx call site aimed at
-    the configured Redmine server has to pass these explicitly.
+    the configured Redmine server has to pass these explicitly. The same goes
+    for REDMINE_USER_AGENT, carried as a client-level ``headers`` entry:
+    a caller that sets client-level headers of its own must merge them.
 
     When ``url`` is given, the settings apply only if it points at the
     configured Redmine host, so a relaxed setting never follows a download
@@ -256,6 +277,9 @@ def httpx_ssl_kwargs(url: Optional[str] = None) -> dict:
     client_cert = _resolve_client_cert()
     if client_cert is not None:
         kwargs["cert"] = client_cert
+    user_agent = get_redmine_user_agent()
+    if user_agent:
+        kwargs["headers"] = {"User-Agent": user_agent}
     return kwargs
 
 
@@ -456,6 +480,19 @@ def resolve_request_credential(*, strict: bool) -> Optional[RequestCredential]:
             )
         return RequestCredential(kind="api-key-login", api_key=key)
 
+    # trusted-header: the request runs as the user the proxy names, through
+    # the administrator key plus X-Redmine-Switch-User, which only
+    # _get_redmine_client sets up, after a Redmine lookup. No credential here
+    # can carry that, and falling through would hand out the bare
+    # administrator key as a legacy one.
+    if g["REDMINE_AUTH_MODE"] == "trusted-header":
+        if not strict:
+            return None
+        raise PerUserAuthError(
+            "trusted-header: the request carries no credential of its own; "
+            "Redmine calls go through _get_redmine_client."
+        )
+
     # OAuth mode: per-request bearer token from FastMCP's native auth.
     # get_access_token() returns None outside an authenticated request
     # (e.g., legacy mode, or background tasks).
@@ -498,6 +535,22 @@ def _get_redmine_client() -> Redmine:
 
     if g["redmine"] is not None:
         return g["redmine"]
+
+    # trusted-header: an authenticating proxy names the caller's Redmine
+    # login in a request header, and every call switches to that user through
+    # the administrator key, once Redmine confirms the key is still an
+    # administrator's. Decided by the mode alone, before
+    # resolve_request_credential, which would hand back the bare
+    # administrator key as a legacy credential.
+    if g["REDMINE_AUTH_MODE"] == "trusted-header":
+        from ._trusted_header import resolve_trusted_login
+
+        try:
+            request = get_http_request()
+        except RuntimeError:
+            request = None
+        login = resolve_trusted_login(request)  # raises PerUserAuthError
+        return _new_client(key=g["REDMINE_API_KEY"], impersonate=login)
 
     cred = resolve_request_credential(strict=True)
 

@@ -12,8 +12,8 @@ uploading it before the request being asked for is issued. So a filter key on a
 read tool performs a local file read and a write to Redmine, and neither
 ``REDMINE_MCP_READ_ONLY`` nor the ``uploads`` scope check in
 ``oauth_scopes.py`` sees it: the read-only gate fires only for
-``ActionMode.WRITE`` actions, and the scope check reads the write tools' own
-named ``uploads`` parameter, not a key nested inside ``filters``.
+non-read (``WRITE`` or ``DELETE``) actions, and the scope check reads the
+write tools' own named ``uploads`` parameter, not a key nested inside ``filters``.
 
 The tests drive the real tools with only ``engine.request`` stubbed, so the
 merge order, the validation and the library's own decoding are all real. Each
@@ -122,7 +122,7 @@ async def test_issue_filters_refusal_survives_read_only_mode(
 
     Pinned because ``REDMINE_MCP_READ_ONLY`` is the mechanism a reader would
     assume already covers this, and it does not: the gate fires only for
-    ``ActionMode.WRITE`` and this is a read tool.
+    a non-read mode and this is a read tool.
     """
     monkeypatch.setenv("REDMINE_MCP_READ_ONLY", "true")
     secret = tmp_path / "dot-env"
@@ -305,4 +305,41 @@ async def test_query_id_stays_reserved_on_contacts(engine, crm):
     result = await manage_contact(action="list", filters={"query_id": 7})
 
     assert "query_id" in _error(result)
+    assert engine.calls == []
+
+
+# --------------------------------------------------------------------------
+# additional_tags plugin: its ``tags`` filter joins the accepted keys only
+# while REDMINE_TAGS_ENABLED is on.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["Backend", "Backend|Urgent", "!*", "*"])
+async def test_tags_filter_reaches_redmine_when_enabled(engine, monkeypatch, value):
+    monkeypatch.setenv("REDMINE_TAGS_ENABLED", "true")
+    result = await list_redmine_issues(filters={"tags": value, "status_id": "*"})
+
+    assert not isinstance(result, dict) or "error" not in result, result
+    assert len(engine.calls) == 1, engine.urls
+    sent = engine.calls[0]["params"]
+    assert sent["tags"] == value
+    assert sent["status_id"] == "*"
+
+
+@pytest.mark.asyncio
+async def test_tags_filter_refused_when_disabled(engine, monkeypatch):
+    monkeypatch.delenv("REDMINE_TAGS_ENABLED", raising=False)
+    result = await list_redmine_issues(filters={"tags": "Backend"})
+
+    assert "tags" in _error(result)
+    assert engine.calls == []
+
+
+@pytest.mark.asyncio
+async def test_tags_filter_value_must_be_scalar(engine, monkeypatch):
+    monkeypatch.setenv("REDMINE_TAGS_ENABLED", "true")
+    result = await list_redmine_issues(filters={"tags": ["Backend", "Urgent"]})
+
+    assert "tags" in _error(result)
     assert engine.calls == []

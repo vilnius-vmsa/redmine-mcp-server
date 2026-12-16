@@ -15,6 +15,11 @@ def _is_read_only_mode() -> bool:
     return _is_true_env("REDMINE_MCP_READ_ONLY", "false")
 
 
+def _is_delete_disabled() -> bool:
+    """Check if delete operations are refused (REDMINE_MCP_DISABLE_DELETE)."""
+    return _is_true_env("REDMINE_MCP_DISABLE_DELETE", "false")
+
+
 def _is_agile_enabled() -> bool:
     """Check if RedmineUP Agile plugin support is enabled."""
     return _is_true_env("REDMINE_AGILE_ENABLED", "false")
@@ -285,6 +290,10 @@ def get_transport() -> str:
     Claude Desktop, Codex CLI and Kiro configure without a bridge. Any other
     value refuses to start rather than falling back to HTTP, so a typo does
     not leave the client waiting on a server it never reaches.
+
+    Reads the env var only, unlike :func:`_is_stdio_transport`, which also
+    honours a stdio run that has already started. Its one caller,
+    ``main()``, runs before any run can start, so the two agree there.
     """
     value = os.getenv("REDMINE_MCP_TRANSPORT", "").strip().lower() or "http"
     if value not in TRANSPORTS:
@@ -295,8 +304,32 @@ def get_transport() -> str:
     return value
 
 
+# Set by the server's run_stdio_async hook: a run can choose stdio without
+# the env var (a bare mcp.run() defaults to it, as does
+# ``fastmcp run --transport stdio``), and then there is no URL either.
+_STDIO_RUNTIME = False
+
+
+def mark_stdio_runtime() -> None:
+    """Record that this process is serving MCP over stdio (#480)."""
+    global _STDIO_RUNTIME
+    _STDIO_RUNTIME = True
+
+
+def _reset_stdio_runtime() -> None:
+    """Forget :func:`mark_stdio_runtime` (tests)."""
+    global _STDIO_RUNTIME
+    _STDIO_RUNTIME = False
+
+
 def _is_stdio_transport() -> bool:
-    """True when the server runs over stdio and so has no URL of its own."""
+    """True when the server runs over stdio and so has no URL of its own.
+
+    Either the env var says so, or a stdio run has started in this process
+    (:func:`mark_stdio_runtime`).
+    """
+    if _STDIO_RUNTIME:
+        return True
     return os.getenv("REDMINE_MCP_TRANSPORT", "").strip().lower() == "stdio"
 
 
@@ -306,6 +339,35 @@ def _get_int_env(var_name: str, default: int) -> int:
         return int(os.getenv(var_name, str(default)))
     except (ValueError, TypeError):
         return default
+
+
+def get_notification_budget() -> tuple[int, int]:
+    """The notification budget and its window in minutes (#469).
+
+    ``REDMINE_MCP_NOTIFY_BUDGET`` is how many notifications one caller may
+    cause in the window before the result carries a warning. Unset or ``0``
+    switches the warning off, which is the default.
+    ``REDMINE_MCP_NOTIFY_WINDOW_MIN`` is the window, 30 minutes by default.
+
+    Raises ``RuntimeError`` for a value that is not a whole number, a
+    negative budget or a window below one minute, so a typo fails at startup
+    instead of switching the warning off without a word.
+    """
+
+    def read(var_name: str, default: int, lowest: int) -> int:
+        raw = os.getenv(var_name, "").strip()
+        if not raw:
+            return default
+        if not raw.isdigit() or int(raw) < lowest:
+            raise RuntimeError(
+                f"{var_name} must be a whole number of at least {lowest}, got {raw!r}"
+            )
+        return int(raw)
+
+    return (
+        read("REDMINE_MCP_NOTIFY_BUDGET", 0, 0),
+        read("REDMINE_MCP_NOTIFY_WINDOW_MIN", 30, 1),
+    )
 
 
 def get_redmine_timeout() -> tuple[float, float] | None:
@@ -329,6 +391,18 @@ def get_redmine_timeout() -> tuple[float, float] | None:
     if seconds <= 0:
         return None
     return (min(10.0, float(seconds)), float(seconds))
+
+
+def get_redmine_user_agent() -> str | None:
+    """Return the ``User-Agent`` to send to Redmine, or ``None`` for the default.
+
+    ``REDMINE_USER_AGENT`` exists for reverse proxies and WAFs in front of
+    Redmine that refuse the stock ``python-requests/x.y`` / ``python-httpx/x.y``
+    agents: without it every call fails with a 403 or a dropped connection
+    that does not say why. Unset or blank keeps each library's own default.
+    """
+    value = (os.getenv("REDMINE_USER_AGENT") or "").strip()
+    return value or None
 
 
 def _get_upload_file_roots() -> list[str]:

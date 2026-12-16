@@ -145,10 +145,15 @@ async def detect_format(
     if not base.startswith("http"):
         return None
     try:
-        # Restrict relaxed TLS settings to the configured Redmine host. The
-        # detector accepts a base URL supplied by the caller, so omitting it
-        # here could apply REDMINE_SSL_VERIFY/REDMINE_SSL_CERT to another host.
-        kwargs = {**_client.httpx_ssl_kwargs(base), **cred.httpx_kwargs()}
+        # Restrict relaxed TLS settings (and the configured User-Agent) to the
+        # configured Redmine host. The detector accepts a base URL supplied by
+        # the caller, so omitting it here could apply
+        # REDMINE_SSL_VERIFY/REDMINE_SSL_CERT to another host.
+        conn_kwargs = _client.httpx_ssl_kwargs(base)
+        auth_kwargs = cred.httpx_kwargs()
+        kwargs = {**conn_kwargs, **auth_kwargs}
+        if "headers" in conn_kwargs and "headers" in auth_kwargs:
+            kwargs["headers"] = {**conn_kwargs["headers"], **auth_kwargs["headers"]}
         if transport is not None:
             kwargs["transport"] = transport
         async with httpx.AsyncClient(

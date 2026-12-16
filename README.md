@@ -30,6 +30,7 @@ A Model Context Protocol (MCP) server that connects AI assistants to Redmine. It
 - **Flexible Authentication**: API key, username/password, OAuth2 per-user tokens, or a browser login with each user's own API key on Redmines without OAuth
 - **Prompt Injection Protection**: User-controlled content wrapped in boundary tags for safe LLM consumption
 - **Read-Only Mode**: Restrict to read-only operations via `REDMINE_MCP_READ_ONLY` environment variable
+- **No-Delete Mode**: Allow reads, creates and updates but refuse deletes via `REDMINE_MCP_DISABLE_DELETE`
 - **HTTP File Serving**: Secure attachment access via UUID-based URLs with automatic expiry
 - **Pagination Support**: Handle large result sets with configurable limits
 - **MCP Compliant**: Built on FastMCP with HTTP transport
@@ -122,7 +123,7 @@ The server runs on `http://localhost:8000` with the MCP endpoint at `/mcp`, heal
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `REDMINE_URL` | Yes | – | Base URL of your Redmine instance |
-| `REDMINE_AUTH_MODE` | No | `legacy` | Authentication mode: `legacy`, `legacy-per-user`, `oauth`, `oauth-proxy`, or `api-key-login` (see [Authentication](#authentication)) |
+| `REDMINE_AUTH_MODE` | No | `legacy` | Authentication mode: `legacy`, `legacy-per-user`, `oauth`, `oauth-proxy`, `api-key-login`, or `trusted-header` (see [Authentication](#authentication)) |
 | `REDMINE_PER_USER_TRUST_PROXY` | Yes* | `false` | Required for `legacy-per-user` mode. Operator attestation: "this server sits behind TLS and my proxy does not forward client `X-Forwarded-Proto`." |
 | `REDMINE_PER_USER_AUDIT_IDENTITY` | No | `false` | `legacy-per-user` only: resolve and log the Redmine user ID per request (adds one extra round-trip) |
 | `REDMINE_API_KEY_LOGIN_ALLOW_ADMIN` | No | `false` | `api-key-login` only: accept the API keys of Redmine administrators. Tokens never carry the `admin` scope either way ([details](docs/api-key-login-auth.md#administrator-accounts)) |
@@ -130,7 +131,12 @@ The server runs on `http://localhost:8000` with the MCP endpoint at `/mcp`, heal
 | `REDMINE_API_KEY_LOGIN_SESSION_DAYS` | No | `30` | `api-key-login` only: how long a session lasts before the user logs in again. Must be positive |
 | `REDMINE_API_KEY_LOGIN_RATE_LIMIT` | No | `300` | `api-key-login` only: login attempts per minute, a process-wide safety ceiling |
 | `REDMINE_API_KEY_LOGIN_BINDING_CRYPTO` | No | `server-secret` | `api-key-login` only: `server-secret` or `token-derived`. `token-derived` puts stored API keys beyond the reach of the volume plus the signing key, at the cost of any server-side read ([details](docs/api-key-login-auth.md#binding-protection)) |
-| `REDMINE_API_KEY` | Yes† | – | API key (legacy mode only) |
+| `REDMINE_TRUSTED_HEADER_TRUST_PROXY` | Yes‖ | `false` | Required for `trusted-header` mode. Operator attestation: "only my authenticating proxy can reach this server, and it overwrites the user header on every request." |
+| `REDMINE_TRUSTED_HEADER_SECRET` | Yes‖ | – | Required for `trusted-header` mode: 32+ character ASCII secret shared with the authenticating proxy (`X-Trusted-Proxy-Secret`) |
+| `REDMINE_TRUSTED_HEADER_ALLOW_ADMIN` | No | `false` | `trusted-header` only: allow running requests as Redmine administrators ([details](docs/trusted-header-auth.md#the-administrator-key)) |
+| `REDMINE_TRUSTED_HEADER_NAME` | No | `X-Forwarded-User` | `trusted-header` only: the request header that names the user |
+| `REDMINE_TRUSTED_HEADER_MATCH` | No | `login` | `trusted-header` only: `login` (the header carries the Redmine login) or `mail` (it carries the user's primary email address) ([details](docs/trusted-header-auth.md#matching-by-email)) |
+| `REDMINE_API_KEY` | Yes†‖ | – | API key (legacy mode; in `trusted-header` mode, the key of a Redmine administrator) |
 | `REDMINE_USERNAME` | Yes† | – | Username for basic auth (legacy mode only) |
 | `REDMINE_PASSWORD` | Yes† | – | Password for basic auth (legacy mode only) |
 | `REDMINE_MCP_BASE_URL` | Yes‡¶ | `http://localhost:3040` | Public base URL of this server, no trailing slash (OAuth modes and `api-key-login`) |
@@ -159,12 +165,16 @@ The server runs on `http://localhost:8000` with the MCP endpoint at `/mcp`, heal
 | `CLEANUP_INTERVAL_MINUTES` | No | `10` | Interval for cleanup task (also deletes expired OAuth state in `oauth-proxy` and `api-key-login` modes) |
 | `ATTACHMENT_EXPIRES_MINUTES` | No | `60` | Expiry window for generated download URLs |
 | `REDMINE_MCP_JOURNAL_VALUE_MAX_CHARS` | No | `500` | Above this many characters, a journal field-change reports its before/after text as `old_value_length` / `new_value_length` with `elided: true` instead of in full. Redmine records a description edit with both texts, so a repeatedly edited ticket otherwise returns several copies of its description. `0` disables eliding; `get_redmine_issue` and `get_private_notes` take `include_journal_values=true` per call. |
+| `REDMINE_MCP_NOTIFY_BUDGET` | No | `0` | Warn when one caller may have sent this many notification emails within the window, across all issues: the tool result then carries a short note, no call is refused. `0` switches it off. See [Notification Email](docs/tool-reference.md#notification-email). |
+| `REDMINE_MCP_NOTIFY_WINDOW_MIN` | No | `30` | The window for `REDMINE_MCP_NOTIFY_BUDGET`, in minutes. |
 | `REDMINE_MCP_EXPOSE_ADMIN_TOOLS` | No | `false` | Expose operator/admin tools on the MCP surface. Currently gates `cleanup_attachment_files`. The background cleanup task runs regardless of this flag. |
 | `REDMINE_SSL_VERIFY` | No | `true` | Enable/disable SSL certificate verification |
 | `REDMINE_SSL_CERT` | No | – | Path to custom CA certificate file |
 | `REDMINE_SSL_CLIENT_CERT` | No | – | Path to client certificate for mutual TLS |
 | `REDMINE_TIMEOUT` | No | `30` | Whole seconds to wait for a Redmine HTTP response before failing the call. Applied as a connect timeout of at most 10s plus a read timeout of the full value. Set to `0` to wait indefinitely, which restores the previous behavior and can hang the request. |
+| `REDMINE_USER_AGENT` | No | – | `User-Agent` header sent on every request to Redmine. Set it when a reverse proxy or WAF in front of Redmine rejects the default `python-requests/x.y` / `python-httpx/x.y` agents (typically with a 403). Unset keeps the libraries' defaults. |
 | `REDMINE_MCP_READ_ONLY` | No | `false` | Block all write operations (create/update/delete) when set to `true` |
+| `REDMINE_MCP_DISABLE_DELETE` | No | `false` | Block only deletes when set to `true`: the delete tools and every `delete` action of a `manage_X` tool. Reads, creates and updates still work. `REDMINE_MCP_READ_ONLY` wins when both are set ([details](docs/tool-reference.md#no-delete-mode)) |
 | `REDMINE_MCP_ALLOW_TOOLS` | No | – | Expose only these tools (comma-separated names). Unset exposes all; set but naming no tool refuses to start. Narrows the surface only: a listed tool whose plugin flag is off stays hidden. Whole tools, so per-action control on `manage_X` remains `REDMINE_MCP_READ_ONLY`'s job. Names matching no tool are warned about at startup ([details](docs/tool-reference.md#tool-allow-list)) |
 | `REDMINE_MCP_ALLOW_TOOLS_FILE` | No | – | Path to a file with one allowed tool name per line (`#` starts a comment). Used when `REDMINE_MCP_ALLOW_TOOLS` is unset or empty |
 | `REDMINE_MCP_EXTENSIONS` | No | – | Python modules to import at startup so they can register tools for an in-house Redmine plugin (comma- or whitespace-separated, imported in order). Unset means none. A module that fails to import, or that claims a family or tool name already taken, stops the server ([details](docs/extensions.md)) |
@@ -183,9 +193,10 @@ The server runs on `http://localhost:8000` with the MCP endpoint at `/mcp`, heal
 | `REDMINE_DMSF_ENABLED` | No | `false` | Enable DMSF document-management plugin support: `manage_document` (action=list/get/create/update). Requires `redmine_dmsf` plugin on the Redmine server. |
 | `REDMINE_HELPDESK_ENABLED` | No | `false` | Enable RedmineUP Helpdesk plugin support: `send_helpdesk_email_reply` (emails a reply to the ticket's customer). Requires the Helpdesk plugin on the Redmine server. Under OAuth it advertises `send_response`, which the Redmine OAuth application must grant before the flag is turned on. |
 | `REDMINE_HELPDESK_TICKETS_ENABLED` | No | `false` | Enable RedmineUP Helpdesk ticket support: `manage_helpdesk_ticket` (action=get/set_contact/create) reads a ticket's Helpdesk data, opens a new ticket for an existing contact, and moves a ticket to another existing contact. Requires the Helpdesk and CRM plugins. Separate from `REDMINE_HELPDESK_ENABLED` because under OAuth it advertises `view_helpdesk_tickets`, `view_contacts`, `view_private_contacts` and `edit_helpdesk_tickets`, which the Redmine OAuth application must grant before the flag is turned on. |
-| `REDMINE_TAGS_ENABLED` | No | `false` | Enable AlphaNodes additional_tags plugin support: `get_redmine_issue` returns a `tags` array, and `create_redmine_issue`/`update_redmine_issue` accept a `tag_list`. Requires the `additional_tags` plugin and the `view_issue_tags` / `create_issue_tags` / `edit_issue_tags` permissions on the Redmine server. |
+| `REDMINE_TAGS_ENABLED` | No | `false` | Enable AlphaNodes additional_tags plugin support: `get_redmine_issue` returns a `tags` array, `create_redmine_issue`/`update_redmine_issue` accept a `tag_list`, and `list_redmine_issues` accepts a `tags` key in `filters`. Requires the `additional_tags` plugin and the `view_issue_tags` / `create_issue_tags` / `edit_issue_tags` permissions on the Redmine server. |
 | `REDMINE_AUTOFILL_REQUIRED_CUSTOM_FIELDS` | No | `false` | Enable one retry for issue creation by filling missing required custom fields |
 | `REDMINE_REQUIRED_CUSTOM_FIELD_DEFAULTS` | No | `{}` | JSON object mapping required custom field names to fallback values used when creating issues |
+| `REDMINE_MCP_FETCH_ALLOWED_HOSTS` | No | – | Hosts `source_url` may download from. Unset allows any public host; a comma-separated list allows only those hostnames (exact match, case ignored, checked on every redirect); `none` turns `source_url` off. A listed host must still resolve to a public address. |
 | `REDMINE_ALLOW_PRIVATE_FETCH_URLS` | No | `false` | **Warning:** disables all SSRF protection for attachment fetching. Never set to `true` in production. |
 
 *\* Required when `REDMINE_AUTH_MODE=legacy-per-user`.*
@@ -193,6 +204,7 @@ The server runs on `http://localhost:8000` with the MCP endpoint at `/mcp`, heal
 *‡ Required when `REDMINE_AUTH_MODE=oauth` or `REDMINE_AUTH_MODE=oauth-proxy`.*
 *§ Required when `REDMINE_AUTH_MODE=oauth-proxy`.*
 *¶ Required when `REDMINE_AUTH_MODE=api-key-login`.*
+*‖ Required when `REDMINE_AUTH_MODE=trusted-header`.*
 Secret values can also be supplied with Docker/Kubernetes-style file variables: `REDMINE_INTROSPECT_CLIENT_SECRET_FILE`, `REDMINE_MCP_JWT_SIGNING_KEY_FILE`, and `REDMINE_OAUTH_CLIENT_SECRET_FILE`.
 
 When `REDMINE_AUTOFILL_REQUIRED_CUSTOM_FIELDS=true`, `create_redmine_issue` retries once on relevant custom-field validation errors (for example `<Field Name> cannot be blank` or `<Field Name> is not included in the list`) and fills values only from:
@@ -265,7 +277,7 @@ For SSL troubleshooting, see the [Troubleshooting Guide](./docs/troubleshooting.
 
 ## Authentication
 
-The server supports five authentication modes, selected via `REDMINE_AUTH_MODE`. It defaults to `legacy`, so existing deployments keep working with no changes; OAuth2 support is purely additive.
+The server supports six authentication modes, selected via `REDMINE_AUTH_MODE`. It defaults to `legacy`, so existing deployments keep working with no changes; OAuth2 support is purely additive.
 
 | Your situation | Mode | Redmine |
 |---|---|---|
@@ -274,8 +286,9 @@ The server supports five authentication modes, selected via `REDMINE_AUTH_MODE`.
 | Hosted server, clients self-register (DCR) | `oauth-proxy` | 6.1+ |
 | Multi-user, no OAuth on your Redmine, users log in in a browser | `api-key-login` | any, incl. Easy Redmine |
 | Multi-user, no OAuth on your Redmine, users set their key in the client | `legacy-per-user` | any |
+| Multi-user, an authenticating proxy in front already knows the user | `trusted-header` | 4.0+ |
 
-The advanced modes are collapsed below. For full setup, the [OAuth2 Setup Guide](./docs/oauth-setup.md) covers `oauth` and `oauth-proxy`, the [api-key-login guide](./docs/api-key-login-auth.md) covers `api-key-login`, and the [legacy-per-user guide](./docs/legacy-per-user-auth.md) covers `legacy-per-user`.
+The advanced modes are collapsed below. For full setup, the [OAuth2 Setup Guide](./docs/oauth-setup.md) covers `oauth` and `oauth-proxy`, the [api-key-login guide](./docs/api-key-login-auth.md) covers `api-key-login`, the [legacy-per-user guide](./docs/legacy-per-user-auth.md) covers `legacy-per-user`, and the [trusted-header guide](./docs/trusted-header-auth.md) covers `trusted-header`.
 
 ### Legacy mode (default)
 
@@ -384,6 +397,26 @@ Use `.vscode/mcp.json` (workspace file) or the user profile `mcp.json`. The work
 ```
 
 **Unsupported:** any client that cannot set a custom request header, or that reserves the `Authorization` header for its own OAuth flow.
+
+</details>
+
+<details>
+<summary><strong>trusted-header mode</strong> (behind an authenticating proxy that already knows the user)</summary>
+
+An authenticating proxy in front of the server, such as an SSO gateway, names the user in a request header. The server calls Redmine with one administrator API key plus `X-Redmine-Switch-User`, Redmine's built-in user impersonation, so each request runs with that user's own permissions. No user handles an API key.
+
+```bash
+REDMINE_AUTH_MODE=trusted-header
+REDMINE_URL=https://redmine.example.com
+REDMINE_API_KEY=<API key of a Redmine administrator>
+REDMINE_TRUSTED_HEADER_TRUST_PROXY=true
+REDMINE_TRUSTED_HEADER_SECRET=<32+ character random ASCII secret>
+# REDMINE_TRUSTED_HEADER_ALLOW_ADMIN=true        # allow requests targeting admin accounts
+# REDMINE_TRUSTED_HEADER_NAME=X-Forwarded-User   # header that names the user
+# REDMINE_TRUSTED_HEADER_MATCH=mail              # header carries an email address instead of a login
+```
+
+**This is an advanced, opt-in mode.** The server trusts the header, so only the proxy may reach it, and the proxy must overwrite the header on every request. Read [`docs/trusted-header-auth.md`](docs/trusted-header-auth.md) for the security requirements and the administrator key before enabling it.
 
 </details>
 
@@ -646,7 +679,7 @@ Claude Desktop, Codex CLI, Kiro and other command-based clients:
 }
 ```
 
-Without an HTTP server there are no URLs to hand out, so `get_redmine_attachment` returns a local `file_path` and `create_upload_ticket` declines; attach local files with `file_path` instead (allowed folders: `ATTACHMENTS_DIR` plus `REDMINE_MCP_UPLOAD_FILE_ROOTS`). Set `ATTACHMENTS_DIR` to an absolute path: the default `./attachments` is relative to the folder the client starts the server in, which is often the project you have open.
+Without an HTTP server there are no URLs to hand out, so `get_redmine_attachment` returns a local `file_path` and `create_upload_ticket` is not listed; attach local files with `file_path` instead (allowed folders: `ATTACHMENTS_DIR` plus `REDMINE_MCP_UPLOAD_FILE_ROOTS`). Set `ATTACHMENTS_DIR` to an absolute path: the default `./attachments` is relative to the folder the client starts the server in, which is often the project you have open.
 
 ### Testing Your Setup
 
@@ -676,7 +709,7 @@ Plugin tools appear in the client's tool list only when their env var is set; wi
 | [DMSF](https://github.com/danmunn/redmine_dmsf) | danmunn (open source) | `REDMINE_DMSF_ENABLED` | 1 tool: `manage_document` |
 | [Helpdesk](https://www.redmineup.com/pages/plugins/helpdesk) | RedmineUP | `REDMINE_HELPDESK_ENABLED` | 1 tool: `send_helpdesk_email_reply` |
 | [Helpdesk tickets](https://www.redmineup.com/pages/plugins/helpdesk) | RedmineUP | `REDMINE_HELPDESK_TICKETS_ENABLED` | 1 tool: `manage_helpdesk_ticket`. Same plugin as Helpdesk, with its own flag because it adds OAuth scopes |
-| [Additional Tags](https://github.com/alphanodes/additional_tags) | AlphaNodes (open source) | `REDMINE_TAGS_ENABLED` | `get_redmine_issue` returns a `tags` array; `create_redmine_issue` / `update_redmine_issue` accept `tag_list` |
+| [Additional Tags](https://github.com/alphanodes/additional_tags) | AlphaNodes (open source) | `REDMINE_TAGS_ENABLED` | `get_redmine_issue` returns a `tags` array; `create_redmine_issue` / `update_redmine_issue` accept `tag_list`; `list_redmine_issues` filters by `tags` |
 
 Agile and Additional Tags add fields to tools you already have, so they
 register no new tools. The other eight bring their own, which appear in
@@ -690,7 +723,7 @@ Tools for a Redmine plugin written in house can be added from a separate package
 
 A deployment can expose a subset of these with `REDMINE_MCP_ALLOW_TOOLS`; everything else disappears from `tools/list` and is refused by `call_tool`.
 
-This MCP server provides 53 core tools for interacting with Redmine, plus 16 plugin tools that are listed only when the matching `REDMINE_*_ENABLED` flag is set (69 in total), and 1 operator tool exposed by `REDMINE_MCP_EXPOSE_ADMIN_TOOLS=true` (maximum of 70). A client connected to a vanilla Redmine sees just the 53 core tools. For full documentation of every tool, see the [Tool Reference](./docs/tool-reference.md).
+This MCP server provides 53 core tools for interacting with Redmine, plus 16 plugin tools that are listed only when the matching `REDMINE_*_ENABLED` flag is set (69 in total), and 1 operator tool exposed by `REDMINE_MCP_EXPOSE_ADMIN_TOOLS=true` (maximum of 70). A client connected to a vanilla Redmine sees just the 53 core tools. One of them, `create_upload_ticket`, is listed only when the server has an HTTP address to receive files at (`PUBLIC_HOST` or a routable `SERVER_HOST`, not stdio). For full documentation of every tool, see the [Tool Reference](./docs/tool-reference.md).
 
 **Core tools (53, always available):** Project Management (10), Issue Operations (13), Time Tracking (4), Discovery / Enumeration (7), Search & Wiki (2), News (4), File Operations (5), Gantt (1), Interactive Apps (6), Meta (1).
 
@@ -885,7 +918,7 @@ Contributions are welcome! Please see our [contributing guide](./docs/contributi
 Thank you to everyone who has helped improve this project through code, reviews, testing, and feature requests:
 
 <!-- contributors:start -->
-[@sebastianelsner](https://github.com/sebastianelsner) · [@mihajlovicjj](https://github.com/mihajlovicjj) · [@timcomport](https://github.com/timcomport) · [@aadnehovda](https://github.com/aadnehovda) · [@Vitexus](https://github.com/Vitexus) · [@Bricklou](https://github.com/Bricklou) · [@martindglaser](https://github.com/martindglaser) · [@LaurensRietveld](https://github.com/LaurensRietveld) · [@pdostal](https://github.com/pdostal) · [@stevehollis-orderflow](https://github.com/stevehollis-orderflow) · [@knasiotis](https://github.com/knasiotis) · [@azelcs](https://github.com/azelcs) · [@fionnb](https://github.com/fionnb) · [@goizper](https://github.com/goizper) · [@mmahmed](https://github.com/mmahmed) · [@andilem](https://github.com/andilem) · [@gino8080](https://github.com/gino8080) · [@siva01c](https://github.com/siva01c) · [@chesterXalan](https://github.com/chesterXalan) · [@mliebischer](https://github.com/mliebischer) · [@slidonnici](https://github.com/slidonnici) · [@mival](https://github.com/mival)
+[@sebastianelsner](https://github.com/sebastianelsner) · [@mihajlovicjj](https://github.com/mihajlovicjj) · [@timcomport](https://github.com/timcomport) · [@aadnehovda](https://github.com/aadnehovda) · [@Vitexus](https://github.com/Vitexus) · [@Bricklou](https://github.com/Bricklou) · [@martindglaser](https://github.com/martindglaser) · [@LaurensRietveld](https://github.com/LaurensRietveld) · [@pdostal](https://github.com/pdostal) · [@stevehollis-orderflow](https://github.com/stevehollis-orderflow) · [@knasiotis](https://github.com/knasiotis) · [@azelcs](https://github.com/azelcs) · [@fionnb](https://github.com/fionnb) · [@goizper](https://github.com/goizper) · [@mmahmed](https://github.com/mmahmed) · [@andilem](https://github.com/andilem) · [@gino8080](https://github.com/gino8080) · [@siva01c](https://github.com/siva01c) · [@chesterXalan](https://github.com/chesterXalan) · [@mliebischer](https://github.com/mliebischer) · [@slidonnici](https://github.com/slidonnici) · [@mival](https://github.com/mival) · [@EnesHasani](https://github.com/EnesHasani) · [@oussamach15](https://github.com/oussamach15) · [@leompxp](https://github.com/leompxp) · [@HotWater-015](https://github.com/HotWater-015) · [@sergiomorillo](https://github.com/sergiomorillo)
 <!-- contributors:end -->
 
 <a href="https://github.com/jztan/redmine-mcp-server/graphs/contributors">
