@@ -16,6 +16,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   application log on each request. The success line still records that a
   user was resolved, without naming them.
 
+### Fixed
+Fork patches to upstream `v2.26.0` code, to be reported upstream and dropped
+once a sync brings the same fix.
+- No-delete mode reads a nested `_destroy` flag the way Rails does: only
+  Rails' false values (`false`, `0`, `f`, `off` and their listed spellings),
+  blank and null leave a record alone. Values such as `"False"` are now
+  refused, and `"f"` or `"OFF"` are no longer.
+- The `set_notes_private` check on `update_redmine_issue` uses the same Rails
+  false values, so a `private_notes` value Redmine reads as true always needs
+  the scope, and `"false"` or `"0"` no longer does.
+- The notification budget reads `extra_fields` on `create_redmine_issue`, so a
+  parent issue set there counts its notification.
+- In `trusted-header` mode, `get_mcp_server_info` logs only the error type when
+  the user lookup fails, not the login or email address in the error.
+
 ### Upstream synchronization
 - Integrated upstream `v2.26.0` (with `v2.24.0` and `v2.25.0`) into the
   fork's `update/upstream-v2.26.0` branch. This brings the `trusted-header`
