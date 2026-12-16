@@ -18,8 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Docker image installs Debian security updates at build time, on top of
   the pinned `python:3.13-slim` base. This clears 11 HIGH findings in glibc,
   OpenSSL, zstd and shadow-utils that Debian had fixed before Docker Hub
-  rebuilt the base image. CI rebuilds the runtime stage without its layer
-  cache, so every image build installs the fixes published by then.
+  rebuilt the base image. The CI build, the release workflow and `deploy.sh`
+  rebuild the runtime stage without its layer cache, so every image build
+  installs the fixes published by then.
 
 ### Fixed
 Fork patches to upstream `v2.26.0` code, to be reported upstream and dropped

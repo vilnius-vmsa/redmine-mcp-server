@@ -92,6 +92,10 @@ jobs:
           tags: ${{ env.IMAGE }}:sha-${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          # As in ci.build.yml: rebuild the runtime stage so its apt-get
+          # upgrade installs the Debian fixes published by now, not the ones
+          # in a cached layer. The builder stage still comes from the cache.
+          no-cache-filters: runtime
 
   publish-pypi:
     needs: [test, build-image]
