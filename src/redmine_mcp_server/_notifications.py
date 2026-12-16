@@ -254,11 +254,13 @@ def issue_fields(arguments: dict) -> dict:
 
     ``create_redmine_issue`` and ``update_redmine_issue`` take them in
     ``fields``, ``copy_issue`` in ``field_overrides``, each as a dict or as a
-    JSON object string. Anything else reads as no fields: the tool itself
-    refuses such a call, so there is nothing to count.
+    JSON object string. ``create_redmine_issue`` also merges ``extra_fields``
+    over ``fields``, so it is read after them, in the same order. Anything
+    else reads as no fields: the tool itself refuses such a call, so there is
+    nothing to count.
     """
     found: dict = {}
-    for key in ("fields", "field_overrides"):
+    for key in ("fields", "extra_fields", "field_overrides"):
         value = arguments.get(key)
         if isinstance(value, str):
             try:

@@ -128,6 +128,14 @@ class TestNotificationCount:
         [
             ("create_redmine_issue", {"fields": {"parent_issue_id": 7}}),
             ("create_redmine_issue", {"fields": '{"parent_issue_id": 7}'}),
+            (
+                "create_redmine_issue",
+                {"fields": {}, "extra_fields": {"parent_issue_id": 7}},
+            ),
+            (
+                "create_redmine_issue",
+                {"fields": {}, "extra_fields": '{"parent_issue_id": 7}'},
+            ),
             ("update_redmine_issue", {"issue_id": 3, "fields": {"parent_issue_id": 7}}),
             ("copy_issue", {"issue_id": 3, "field_overrides": {"parent_issue_id": 7}}),
         ],
