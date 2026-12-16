@@ -88,6 +88,11 @@ jobs:
           sbom: true
           cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:buildcache
           cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:buildcache,mode=max
+          # Rebuild the runtime stage on every build so its apt-get upgrade
+          # step picks up the Debian security fixes published since the last
+          # one; a cached layer would keep the old packages. The builder
+          # stage (Python dependencies) still comes from the cache.
+          no-cache-filters: runtime
 
       - name: Scan published image for critical and high vulnerabilities
         uses: aquasecurity/trivy-action@v0.36.0
