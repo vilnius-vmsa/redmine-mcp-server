@@ -33,7 +33,10 @@ from ._tool_error_middleware import build_error_tool_result
 logger = logging.getLogger(__name__)
 
 _JSON_STRING_PARAMS = frozenset({"fields", "extra_fields", "field_overrides"})
-_NOT_SET = (False, 0, "0", "false", "False", "", None)
+# What Rails does not read as a destroy request: its exact false values
+# (ActiveModel::Type::Boolean::FALSE_VALUES), plus blank and nil, which it
+# casts to nil. Anything else, "False" and "no" included, casts to true.
+_NOT_SET = (False, 0, "0", "f", "F", "false", "FALSE", "off", "OFF", "", None)
 
 
 def _walk(value: Any, path: str, found: List[str]) -> None:
