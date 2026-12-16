@@ -193,11 +193,13 @@ def test_resolve_accepts_the_longest_redmine_login():
     assert resolve_trusted_login(FakeRequest(headers={"X-Forwarded-User": login}))
 
 
-def test_resolve_logs_the_login(caplog):
+def test_resolve_does_not_log_the_login(caplog):
     req = FakeRequest(headers={"X-Forwarded-User": "jsmith"})
-    with caplog.at_level(logging.INFO, logger="redmine_mcp_server"):
+    with caplog.at_level(logging.DEBUG, logger="redmine_mcp_server"):
         resolve_trusted_login(req)
-    assert "jsmith" in " ".join(r.getMessage() for r in caplog.records)
+    logged = " ".join(r.getMessage() for r in caplog.records)
+    assert "trusted-header request resolved" in logged
+    assert "jsmith" not in logged.lower()
 
 
 def test_resolve_rejects_repeated_header_in_scope():

@@ -275,7 +275,9 @@ def resolve_trusted_user(request) -> dict:
     if state is not None:
         state.trusted_header_user = user
 
-    logger.info("trusted-header request as login=%s", user["login"])
+    # No login or email here: the application log must not carry personal
+    # identifiers of the people using the server.
+    logger.info("trusted-header request resolved to an active Redmine user")
     return user
 
 

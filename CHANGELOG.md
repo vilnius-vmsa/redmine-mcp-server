@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Python 3.11 is now the minimum supported version. Python 3.10 was removed
   because it cannot install the patched `dnspython` release required to clear
   CVE-2026-128089.
+- `trusted-header` mode no longer writes the caller's Redmine login to the
+  application log on each request. The success line still records that a
+  user was resolved, without naming them.
 
 ### Upstream synchronization
 - Integrated upstream `v2.26.0` (with `v2.24.0` and `v2.25.0`) into the
