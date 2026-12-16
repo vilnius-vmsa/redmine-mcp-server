@@ -357,9 +357,10 @@ class TestDestructiveKeys:
         assert destructive_keys({"fields": {"deleted_attachment_ids": []}}) == []
 
     # Rails casts every value outside its FALSE_VALUES to true, including
-    # "False", "no", and empty arrays and objects.
+    # "False", "no", empty arrays and objects, and float zero.
     @pytest.mark.parametrize(
-        "flag", [True, 1, "1", "true", "yes", "False", "no", "  false", [], {}]
+        "flag",
+        [True, 1, "1", "true", "yes", "False", "no", "  false", [], {}, 0.0, -0.0],
     )
     def test_nested_destroy(self, flag):
         args = {"fields": {"checklists_attributes": [{"id": 3, "_destroy": flag}]}}

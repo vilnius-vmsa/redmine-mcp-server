@@ -21,11 +21,13 @@ Fork patches to upstream `v2.26.0` code, to be reported upstream and dropped
 once a sync brings the same fix.
 - No-delete mode reads a nested `_destroy` flag the way Rails does: only
   Rails' false values (`false`, `0`, `f`, `off` and their listed spellings),
-  blank and null leave a record alone. Values such as `"False"` are now
-  refused, and `"f"` or `"OFF"` are no longer.
+  blank and null leave a record alone. Values such as `"False"` and float
+  zero (`0.0`), which Rails reads as true, are now refused, and `"f"` or
+  `"OFF"` are no longer.
 - The `set_notes_private` check on `update_redmine_issue` uses the same Rails
-  false values, so a `private_notes` value Redmine reads as true always needs
-  the scope, and `"false"` or `"0"` no longer does.
+  false values, so a `private_notes` value Redmine reads as true (`[]`, `{}`
+  and `0.0` included) always needs the scope, and `"false"` or `"0"` no
+  longer does. Both checks share one helper, `_rails_bool.rails_true`.
 - The notification budget reads `extra_fields` on `create_redmine_issue`, so a
   parent issue set there counts its notification.
 - In `trusted-header` mode, `get_mcp_server_info` logs only the error type when

@@ -28,22 +28,20 @@ from fastmcp.server.middleware import Middleware
 
 from ._env import _is_delete_disabled, _is_read_only_mode
 from ._errors import _DELETE_DISABLED_ERROR
+from ._rails_bool import rails_true
 from ._tool_error_middleware import build_error_tool_result
 
 logger = logging.getLogger(__name__)
 
 _JSON_STRING_PARAMS = frozenset({"fields", "extra_fields", "field_overrides"})
-# What Rails does not read as a destroy request: its exact false values
-# (ActiveModel::Type::Boolean::FALSE_VALUES), plus blank and nil, which it
-# casts to nil. Anything else, "False" and "no" included, casts to true.
-_NOT_SET = (False, 0, "0", "f", "F", "false", "FALSE", "off", "OFF", "", None)
 
 
 def _walk(value: Any, path: str, found: List[str]) -> None:
     if isinstance(value, dict):
         for key, item in value.items():
             here = f"{path}.{key}" if path else str(key)
-            if key == "_destroy" and item not in _NOT_SET:
+            # Rails destroys the record when it casts _destroy to true.
+            if key == "_destroy" and rails_true(item):
                 found.append(here)
             elif key == "deleted_attachment_ids" and item:
                 found.append(here)

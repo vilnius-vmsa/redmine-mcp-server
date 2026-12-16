@@ -455,7 +455,7 @@ class TestNotesOnlyCarveOut:
     # Redmine casts every value outside Rails' FALSE_VALUES to true, so each
     # of these makes the note private just as True does.
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("flag", ["False", "yes", [], {}])
+    @pytest.mark.parametrize("flag", ["False", "yes", [], {}, 0.0, -0.0])
     async def test_rails_truthy_private_note_requires_set_notes_private(
         self, scoped_token, flag
     ):
@@ -471,7 +471,7 @@ class TestNotesOnlyCarveOut:
         assert "set_notes_private" in payload["error"]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("flag", ["false", "0", "f", "off", "", None])
+    @pytest.mark.parametrize("flag", [0, "false", "0", "f", "off", "", None])
     async def test_rails_false_private_note_needs_no_extra_scope(
         self, scoped_token, flag
     ):
