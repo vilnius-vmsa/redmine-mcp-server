@@ -45,8 +45,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     SERVER_PORT=8000 \
     FASTMCP_HOME=/app/data/fastmcp
 
-# Install system dependencies
+# Install system dependencies and the Debian security updates published since
+# the pinned base image was built. The digest pin keeps the base fixed; the
+# upgrade stops the CI image scan from failing on OS fixes that Debian has
+# shipped but Docker Hub has not yet rebuilt python:3.13-slim with.
 RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends && \
     apt-get install -y --no-install-recommends \
         ca-certificates \
         zlib1g && \
