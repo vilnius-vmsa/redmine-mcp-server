@@ -703,12 +703,21 @@ def _is_notes_only_update(arguments: Optional[dict]) -> bool:
 # update, or any privacy change on a note edit, needs the scope too.
 _NOTE_PRIVACY_SCOPES = frozenset({"set_notes_private"})
 
+# What Redmine does not read as a private note: Rails' exact false values
+# (ActiveModel::Type::Boolean::FALSE_VALUES), plus blank and nil, which it
+# casts to nil. Anything else, "False", [] and {} included, casts to true,
+# so Python truthiness cannot decide whether the scope is needed.
+_RAILS_NOT_SET = (None, False, 0, "", "0", "f", "F", "false", "FALSE", "off", "OFF")
+
 
 def _changes_note_privacy(tool_name: str, arguments: Optional[dict]) -> bool:
     args = arguments or {}
     if tool_name == "update_redmine_issue":
         fields = args.get("fields")
-        return isinstance(fields, dict) and bool(fields.get("private_notes"))
+        return (
+            isinstance(fields, dict)
+            and fields.get("private_notes") not in _RAILS_NOT_SET
+        )
     if tool_name == "manage_issue_note" and args.get("action") == "edit":
         return args.get("private_notes") is not None
     return False

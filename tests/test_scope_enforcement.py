@@ -452,6 +452,37 @@ class TestNotesOnlyCarveOut:
             )
         assert result.structured_content == {"updated": 1}
 
+    # Redmine casts every value outside Rails' FALSE_VALUES to true, so each
+    # of these makes the note private just as True does.
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("flag", ["False", "yes", [], {}])
+    async def test_rails_truthy_private_note_requires_set_notes_private(
+        self, scoped_token, flag
+    ):
+        scoped_token(["add_issue_notes"])
+        async with Client(_make_server()) as client:
+            result = await client.call_tool(
+                "update_redmine_issue",
+                {"issue_id": 1, "fields": {"notes": "hi", "private_notes": flag}},
+                raise_on_error=False,
+            )
+        payload = json.loads(result.content[0].text)
+        assert payload["code"] == "INSUFFICIENT_SCOPE"
+        assert "set_notes_private" in payload["error"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("flag", ["false", "0", "f", "off", "", None])
+    async def test_rails_false_private_note_needs_no_extra_scope(
+        self, scoped_token, flag
+    ):
+        scoped_token(["add_issue_notes"])
+        async with Client(_make_server()) as client:
+            result = await client.call_tool(
+                "update_redmine_issue",
+                {"issue_id": 1, "fields": {"notes": "hi", "private_notes": flag}},
+            )
+        assert result.structured_content == {"updated": 1}
+
     @pytest.mark.asyncio
     async def test_edit_with_private_notes_requires_set_notes_private(
         self, scoped_token
