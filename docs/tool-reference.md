@@ -72,6 +72,7 @@ Codes returned for a failed Redmine request:
 | `PROTOCOL_MISMATCH` | `REDMINE_URL` uses the wrong scheme (`http` vs `https`) |
 | `VERSION_MISMATCH` | The feature needs a newer Redmine or plugin version |
 | `READ_ONLY` | A write was refused because `REDMINE_MCP_READ_ONLY=true` |
+| `DELETE_DISABLED` | A delete was refused because `REDMINE_MCP_DISABLE_DELETE=true` |
 | `UNKNOWN_ERROR` | Anything else, including a tool error that set no code of its own |
 
 Codes returned before a request is made:
@@ -107,6 +108,29 @@ with `Email:`, so the model can put all changes to one issue into one call.
 Who gets the mail depends on the notification settings in Redmine and on each
 user's own setting, which the REST API does not show. The table lives in
 `src/redmine_mcp_server/_notifications.py`.
+
+**Budget across issues.** The sentence helps with several calls on one issue,
+not with one change each on twenty issues. Set `REDMINE_MCP_NOTIFY_BUDGET` to
+a number, for example `10`, and the server counts the notifications of each
+caller over the last `REDMINE_MCP_NOTIFY_WINDOW_MIN` minutes (default 30).
+From that number on, the result of every further mailing call carries a note,
+as `notification_warning` in the result and in its text:
+
+```
+Email: 12 notifications may have been sent in the last 30 minutes, across 9 issues (#101, #102, ...). Check with the user before changing more.
+```
+
+It warns only, no call is refused, and it is off by default. The count is an
+estimate: a relation counts twice, a subtask once more for its parent, and
+the server cannot see whether Redmine or a plugin muted the mail. It is kept
+in memory and starts again after a restart.
+
+Who a caller is depends on the auth mode. In `legacy` mode all clients of one
+server share one count, because they are all the one configured account. In
+the OAuth modes it is the Redmine user behind the token. If the token does
+not name that user, the server asks Redmine after each mailing call
+(`GET /users/current.json`). If that lookup fails, the call is not counted,
+and the server logs that once.
 
 ## Security Best Practices
 
@@ -298,6 +322,55 @@ instead of executing (write actions only — read actions within the same tool s
 - `manage_helpdesk_ticket`: `set_contact`, `create` blocked; `get` allowed (also requires `REDMINE_HELPDESK_TICKETS_ENABLED=true`)
 
 All read tools (`get_redmine_issue`, `list_redmine_issues`, `list_redmine_projects`, etc.) continue to work normally. `manage_order` has only read actions (`list`, `get`), so read-only mode leaves it untouched. The admin-gated `cleanup_attachment_files` tool (when registered via `REDMINE_MCP_EXPOSE_ADMIN_TOOLS=true`) is also unaffected — it performs local filesystem cleanup, not Redmine mutations.
+
+### No-Delete Mode
+
+Block only deletes, leaving reads, creates and updates working, by setting the
+`REDMINE_MCP_DISABLE_DELETE` environment variable:
+
+```bash
+# In .env file
+REDMINE_MCP_DISABLE_DELETE=true
+```
+
+When enabled, these return an error with `code: "DELETE_DISABLED"` instead of
+executing:
+
+**Delete tools:**
+- `delete_redmine_issue`
+- `delete_redmine_news`
+- `delete_file`
+
+**The `delete` action only** (every other action of the tool still works):
+- `manage_redmine_wiki_page`
+- `manage_redmine_version`
+- `manage_issue_category`
+- `manage_issue_relation`
+- `manage_contact` (also requires `REDMINE_CRM_ENABLED=true`)
+- `manage_deal`, `manage_deal_category` (also require `REDMINE_DEALS_ENABLED=true`)
+- `manage_crm_note` (also requires `REDMINE_CRM_ENABLED=true` or `REDMINE_DEALS_ENABLED=true`)
+
+**`manage_issue_note` `edit` to blank text:** Redmine deletes a note whose text
+is cleared when the note carries no field changes, so an edit that would leave
+it empty (including a `notes_edits` patch that removes all of it) is refused
+too.
+
+**Writes that delete:** any tool call whose arguments carry a non-empty
+`deleted_attachment_ids` (an issue update deletes those attachments) or a
+truthy `_destroy` inside a nested `*_attributes` payload (checklist items, a
+contact's address, or whatever a plugin accepts) is refused before it reaches
+Redmine. The hint names the offending keys; leave them out to make the rest of
+the change. Only argument keys are checked, never text.
+
+Not blocked: `remove` on `manage_issue_watcher` and `manage_project_member`, and
+`remove_from_project` on `manage_contact`. They undo a link rather than destroy
+a record, and the matching add restores it. `cleanup_attachment_files` is not
+blocked either, since it only removes this server's own expired download copies.
+
+`REDMINE_MCP_READ_ONLY` covers every write, deletes included, so with both set a
+delete returns `READ_ONLY`. `get_mcp_server_info` reports the setting as
+`delete_disabled`. Like read-only mode, this refuses at call time and leaves the
+tools listed; use the [tool allow list](#tool-allow-list) to hide a tool.
 
 ### Tool Allow List
 
@@ -1303,7 +1376,7 @@ Creates a new issue in the specified project. Blocked when `REDMINE_MCP_READ_ONL
 - `project_id` (integer, required): Target project ID
 - `subject` (string, required): Issue subject/title
 - `description` (string, optional): Issue description. Default: `""`. Mutually exclusive with `description_upload_id`.
-- `description_upload_id` (string, optional): Take the whole description from a file staged with [`create_upload_ticket`](#create_upload_ticket), decoded as UTF-8. **The way to open an issue with a long description.**
+- `description_upload_id` (string, optional): Take the whole description from a file staged with [`create_upload_ticket`](#create_upload_ticket), decoded as UTF-8. When `create_upload_ticket` is listed, the way to open an issue with a long description.
 - `fields` (object|string, optional): Additional Redmine fields as:
   - an object (`{"priority_id": 3, "tracker_id": 1}`), or
   - a serialized JSON object string (for MCP clients that pass string payloads)
@@ -1314,7 +1387,7 @@ Creates a new issue in the specified project. Blocked when `REDMINE_MCP_READ_ONL
   - Exactly ONE source key:
     - `content_base64` (string): Raw file bytes encoded as base64. `filename` is required when using this source.
     - `source_url` (string): HTTP(S) URL the server fetches. Filename is derived from the URL or `Content-Disposition` if omitted.
-    - `upload_id` (string): A file staged with `create_upload_ticket`. **The way to send a file that lives on the caller's own machine** — the caller POSTs the bytes to the ticket's `upload_url` in one request, so they go from disk to the server directly and are never written into a tool argument. Filename defaults to the one the ticket was created with. Only the caller who created the ticket can name it here; to anyone else it reads as an unknown id.
+    - `upload_id` (string): A file staged with `create_upload_ticket`, when it is listed: then the way to send a file that lives on the caller's own machine. The caller POSTs the bytes to the ticket's `upload_url` in one request, so they go from disk to the server directly and are never written into a tool argument. Filename defaults to the one the ticket was created with. Only the caller who created the ticket can name it here; to anyone else it reads as an unknown id.
     - `file_path` (string): Absolute path to a file already on the server. Must be inside `ATTACHMENTS_DIR` or a directory listed in `REDMINE_MCP_UPLOAD_FILE_ROOTS`. Filename is derived from the path if omitted. The path is resolved on the server's own filesystem. Where the server runs on the caller's machine that includes the caller's own files, and this source costs no tokens; over HTTP the two are different hosts, and no value of `REDMINE_MCP_UPLOAD_FILE_ROOTS` can bridge the gap — such a file travels as `content_base64` or `source_url`, neither of which needs roots configured.
   - `filename` (string, optional): Name the attachment will have in Redmine. Required for `content_base64`; derived for other sources when omitted.
   - `sha256` (string, optional) / `size_bytes` (integer, optional): what the caller meant to send. Checked after the content is resolved and before anything reaches Redmine; a mismatch refuses the whole call. Worth passing with `content_base64`, whose payload is written out by the model and can arrive mangled.
@@ -1425,7 +1498,7 @@ Updates an existing issue with the provided fields. Blocked when `REDMINE_MCP_RE
   - Exactly ONE source key:
     - `content_base64` (string): Raw file bytes encoded as base64. `filename` is required when using this source.
     - `source_url` (string): HTTP(S) URL the server fetches. Filename is derived from the URL or `Content-Disposition` if omitted.
-    - `upload_id` (string): A file staged with `create_upload_ticket`. **The way to send a file that lives on the caller's own machine** — the caller POSTs the bytes to the ticket's `upload_url` in one request, so they go from disk to the server directly and are never written into a tool argument. Filename defaults to the one the ticket was created with. Only the caller who created the ticket can name it here; to anyone else it reads as an unknown id.
+    - `upload_id` (string): A file staged with `create_upload_ticket`, when it is listed: then the way to send a file that lives on the caller's own machine. The caller POSTs the bytes to the ticket's `upload_url` in one request, so they go from disk to the server directly and are never written into a tool argument. Filename defaults to the one the ticket was created with. Only the caller who created the ticket can name it here; to anyone else it reads as an unknown id.
     - `file_path` (string): Absolute path to a file already on the server. Must be inside `ATTACHMENTS_DIR` or a directory listed in `REDMINE_MCP_UPLOAD_FILE_ROOTS`. Filename is derived from the path if omitted. The path is resolved on the server's own filesystem. Where the server runs on the caller's machine that includes the caller's own files, and this source costs no tokens; over HTTP the two are different hosts, and no value of `REDMINE_MCP_UPLOAD_FILE_ROOTS` can bridge the gap — such a file travels as `content_base64` or `source_url`, neither of which needs roots configured.
   - `filename` (string, optional): Name the attachment will have in Redmine. Required for `content_base64`; derived for other sources when omitted.
   - `sha256` (string, optional) / `size_bytes` (integer, optional): what the caller meant to send. Checked after the content is resolved and before anything reaches Redmine; a mismatch refuses the whole call. Worth passing with `content_base64`, whose payload is written out by the model and can arrive mangled.
@@ -1570,7 +1643,7 @@ update_redmine_issue(
 
 ### `delete_redmine_issue`
 
-Hard-delete an issue via `DELETE /issues/{id}.json`. Blocked when `REDMINE_MCP_READ_ONLY=true`.
+Hard-delete an issue via `DELETE /issues/{id}.json`. Blocked when `REDMINE_MCP_READ_ONLY=true` or `REDMINE_MCP_DISABLE_DELETE=true`.
 
 Issue deletion in Redmine is **irreversible** and cascades to subtasks, journals (comments), attachments, time entries, and inbound relations from issues that referenced this one. To prevent accidental destruction, the tool refuses unless `confirm_delete=True`, and refuses *again* when the issue has subtasks unless `confirm_delete_with_children=True` is also passed.
 
@@ -1723,7 +1796,7 @@ manage_issue_relation(action="delete", relation_id=42)
 ```
 
 **Notes:**
-- `list` is allowed in read-only mode; `create` and `delete` are blocked when `REDMINE_MCP_READ_ONLY=true`.
+- `list` is allowed in read-only mode; `create` and `delete` are blocked when `REDMINE_MCP_READ_ONLY=true`. `delete` alone is also blocked when `REDMINE_MCP_DISABLE_DELETE=true`.
 
 ---
 
@@ -1779,7 +1852,7 @@ Edit text or toggle privacy of a Redmine journal entry (issue note). `get_privat
 - `action` (string, required): Allowed: `edit`, `set_private`
 - `journal_id` (integer, required): ID of the journal entry (from `get_redmine_issue` with `include_journals=true`). Each journal in that response also carries `notes_sha256`, the digest of its raw notes, for `notes_expected_sha256`
 - `notes` (string): New notes text (may be empty to clear). For `action="edit"`, one of `notes` or `notes_upload_id` is required and they are mutually exclusive
-- `notes_upload_id` (string, optional): Take the new note from a file staged with [`create_upload_ticket`](#create_upload_ticket), decoded as UTF-8. **Prefer this for a long note** — the text goes from disk to the server instead of being written out into the tool argument, which is slow for a long one and drops characters. The response then carries `notes_length` and `notes_sha256` instead of the note itself, since echoing it back would put the whole thing in the conversation anyway
+- `notes_upload_id` (string, optional): Take the new note from a file staged with [`create_upload_ticket`](#create_upload_ticket), decoded as UTF-8. When `create_upload_ticket` is listed, **prefer this for a long note**: the text goes from disk to the server instead of being written out into the tool argument, which is slow for a long one and drops characters. The response then carries `notes_length` and `notes_sha256` instead of the note itself, since echoing it back would put the whole thing in the conversation anyway
 - `notes_edits` (list, optional): Change part of a long note in place: `{find, replace}` pairs applied in order on the server. Each `find` must occur **exactly once** in the note as it stands after the preceding edits; zero matches or several refuse the whole call and write nothing. **Requires `issue_id`.** Mutually exclusive with `notes` and `notes_upload_id`
 - `notes_expected_sha256` (string, optional): the digest the note had when it was read. **Echo back the `notes_sha256` each journal carries** — do not hash the `notes` you read, they are wrapped in boundary tags whose id changes per call. Checked before any edit; a mismatch refuses the call rather than overwriting whatever changed in between
 - `issue_id` (integer, optional): the issue the journal belongs to. **Required with `notes_edits` and ignored otherwise** — patching reads the note first, and Redmine offers no endpoint for a single journal, so it can only be read through its issue. A `journal_id` that is not among that issue's visible journals is refused and nothing is written
@@ -1859,7 +1932,7 @@ manage_issue_category(action="delete", category_id=3, reassign_to_id=7)
 ```
 
 **Notes:**
-- `list` works in read-only mode; `create`, `update`, and `delete` are blocked when `REDMINE_MCP_READ_ONLY=true`.
+- `list` works in read-only mode; `create`, `update`, and `delete` are blocked when `REDMINE_MCP_READ_ONLY=true`. `delete` alone is also blocked when `REDMINE_MCP_DISABLE_DELETE=true`.
 - `update` requires at least one of `name` or `assigned_to_id`.
 
 ---
@@ -2404,7 +2477,7 @@ List, get, create, update, delete, or rename a Redmine wiki page. Replaces `list
 - `redirect_existing_links` (boolean, optional): When `true` (default), `rename` creates a `WikiRedirect` from the old title to the new title
 - `uploads` (list, optional): Files to attach to the page on `create` and `update`. Requires the `edit_wiki_pages` permission on the project. Maximum 10 items. Each item is an object with:
   - Exactly ONE source key:
-    - `upload_id` (string): A file staged with `create_upload_ticket`. **The way to send a file that lives on the caller's own machine** — the caller POSTs the bytes to the ticket's `upload_url` in one request, so they go from disk to the server directly and are never written into a tool argument. Filename defaults to the one the ticket was created with. Only the caller who created the ticket can name it here; to anyone else it reads as an unknown id.
+    - `upload_id` (string): A file staged with `create_upload_ticket`, when it is listed: then the way to send a file that lives on the caller's own machine. The caller POSTs the bytes to the ticket's `upload_url` in one request, so they go from disk to the server directly and are never written into a tool argument. Filename defaults to the one the ticket was created with. Only the caller who created the ticket can name it here; to anyone else it reads as an unknown id.
     - `source_url` (string): HTTP(S) URL the server fetches. Filename is derived from the URL or `Content-Disposition` if omitted.
     - `content_base64` (string): Raw file bytes encoded as base64. `filename` is required when using this source. For small content the caller **generated**, not for a file on disk: the payload is written out character by character by the model and a long one does not reliably survive that. Pass `sha256` with it.
     - `file_path` (string): Absolute path to a file already on the server. Must be inside `ATTACHMENTS_DIR` or a directory listed in `REDMINE_MCP_UPLOAD_FILE_ROOTS`. Filename is derived from the path if omitted. The path is resolved on the server's own filesystem, so it reaches the caller's own files only where the server runs on the caller's machine; against a server on a different host it cannot, whatever the roots are set to.
@@ -2414,7 +2487,7 @@ List, get, create, update, delete, or rename a Redmine wiki page. Replaces `list
   - `description` (string, optional): Human-readable description for the attachment.
 - `expected_version` (integer, optional): The `version` the page had when the caller read it, for an `update` that changes the text. Redmine answers a stale one with an edit conflict, where the write would otherwise overwrite the other edit silently. Pass it whenever the new text was derived from a page read earlier. With `text_edits` a page that has moved on is refused before anything is sent. Ignored on an attachment-only `update` and by the other actions: Redmine checks the version only when the text changes, and an attachment-only `update` and a `rename` already send the version they read along with the text they echo back.
 - `text_edits` (list, optional): Change part of a long page in place, for `update`: `{"find": ..., "replace": ...}` pairs applied in order on the server. **Prefer this to `text` for a long page**, which would otherwise be written out in full into the tool argument. Each `find` must occur exactly once in the page as it stands after the preceding edits; zero matches or several refuse the whole call and change nothing. Line endings are normalized for matching and the page's own convention is restored on the way out. The write carries the version that was patched, so an edit landing in between is an edit conflict. Mutually exclusive with `text` and `text_upload_id`.
-- `text_upload_id` (string, optional): Take the whole page from a file staged with [`create_upload_ticket`](#create_upload_ticket), decoded as UTF-8, for `create` and `update`. For a long page that really is all new. Mutually exclusive with `text` and `text_edits`.
+- `text_upload_id` (string, optional): Take the whole page from a file staged with [`create_upload_ticket`](#create_upload_ticket), decoded as UTF-8, for `create` and `update`. For a long page that really is all new, when `create_upload_ticket` is listed. Mutually exclusive with `text` and `text_edits`.
 
 **Returns:**
 - `list`: array of page metadata dicts (`title`, `version`, `parent_title` if present, `created_on`, `updated_on`) — no body text
@@ -2522,7 +2595,7 @@ manage_redmine_wiki_page(
 ```
 
 **Notes:**
-- `list` and `get` are allowed in read-only mode; `create`, `update`, `delete`, and `rename` are blocked when `REDMINE_MCP_READ_ONLY=true`.
+- `list` and `get` are allowed in read-only mode; `create`, `update`, `delete`, and `rename` are blocked when `REDMINE_MCP_READ_ONLY=true`. `delete` alone is also blocked when `REDMINE_MCP_DISABLE_DELETE=true`.
 - Wiki page titles typically use underscores instead of spaces.
 - Content format depends on the Redmine server's Text formatting setting (Textile, Markdown, CommonMark or none). The tool's description states which syntax this server renders; `get_mcp_server_info` returns it as `text_formatting`. See `REDMINE_TEXT_FORMATTING`.
 - Use `get_redmine_attachment` to download wiki attachments.
@@ -2696,7 +2769,9 @@ Reserve a slot for a file on the caller's own machine and return the URL to send
 - `filename` (string, optional): Name the attachment should get. Overridable later, but passing it now keeps the staged file recognisable.
 - `content_type` (string, optional): MIME type recorded with the staged file.
 
-**Returns:** `{upload_url, upload_id, ticket, filename, expires_at, max_bytes}`, or `{"error": ...}` when the server has no publicly reachable address (`REDMINE_MCP_TRANSPORT=stdio`, or neither `PUBLIC_HOST` nor a routable `SERVER_HOST`) and therefore no URL to hand out, or when it cannot identify the caller to bind the slot to (see the notes below).
+**Listed only when the server has an HTTP address** a caller can send the file to: a non-empty `PUBLIC_HOST`, or a routable `SERVER_HOST`. Over stdio (any stdio start, with or without `REDMINE_MCP_TRANSPORT=stdio`) or over HTTP without such an address, the tool is not in `tools/list`; a server on the caller's machine reads local files through `file_path` instead.
+
+**Returns:** `{upload_url, upload_id, ticket, filename, expires_at, max_bytes}`, or `{"error": ...}` for a direct caller when the server has no publicly reachable address (any stdio start, or neither a non-empty `PUBLIC_HOST` nor a routable `SERVER_HOST`) and therefore no URL to hand out, or when it cannot identify the caller to bind the slot to (see the notes below).
 
 **Flow:**
 1. Call `create_upload_ticket`.
@@ -2724,8 +2799,8 @@ Upload a file to a Redmine project's Files section. Uses Redmine's standard two-
 This is the project's document store, not an attachment on something. To attach a file to an issue, pass `uploads` to `create_redmine_issue` or `update_redmine_issue`; to a wiki page, pass `uploads` to `manage_redmine_wiki_page`. All three take the same content sources as this tool.
 
 **Provide exactly ONE of `upload_id`, `source_url`, `content_base64`, or `file_path`:**
-- `upload_id` (string) — a file staged with `create_upload_ticket`. **The way to send a file that lives on the caller's own machine**; the bytes never enter a tool argument. Only the caller who created the ticket can name it.
-- `source_url` (string) — the server downloads from an HTTP(S) URL. Preferred whenever the file is already reachable at one, including chaining from another MCP tool that returns a download URL, since it spares the caller the bytes entirely.
+- `upload_id` (string): a file staged with `create_upload_ticket`, when it is listed: then the way to send a file that lives on the caller's own machine; the bytes never enter a tool argument. Only the caller who created the ticket can name it.
+- `source_url` (string): the server downloads from an HTTP(S) URL. Preferred whenever the file is already reachable at one, including chaining from another MCP tool that returns a download URL, since it spares the caller the bytes entirely. An operator can limit the hosts it reaches with `REDMINE_MCP_FETCH_ALLOWED_HOSTS` (exact hostnames, checked on every redirect hop) or turn it off with `none`; a refused host returns an error naming the setting.
 - `content_base64` (string) — raw file bytes encoded as base64. For content the caller **generated** and that is small: a short CSV, an SVG, a note. Not for a file on disk — the payload is written out by the model itself. Pass `sha256` with it.
 - `file_path` (string): a path read on **this server's own** filesystem, inside `ATTACHMENTS_DIR` or a directory listed in `REDMINE_MCP_UPLOAD_FILE_ROOTS`. Filename is derived from the path if `filename` is omitted. It reaches the caller's own files only where the server runs on the caller's machine; against a server on a different host a caller-side path cannot be read, whatever the roots are set to.
 
@@ -2799,7 +2874,7 @@ Delete a file from a Redmine project. Uses `DELETE /attachments/{id}.json` since
 **Notes:**
 - Redmine's `DELETE /attachments/{id}.json` removes ANY attachment, not just project files. To prevent accidental deletion of issue attachments, `delete_file` first fetches the target and checks its `container_type`. If it's not `Project` (e.g., it's an `Issue` or `WikiPage` attachment), the tool refuses and tells the caller how to bypass.
 - To intentionally delete an issue/wiki/news attachment via this tool, pass `confirm_delete_any_attachment=True`.
-- Respects `REDMINE_MCP_READ_ONLY`.
+- Respects `REDMINE_MCP_READ_ONLY` and `REDMINE_MCP_DISABLE_DELETE`.
 
 ---
 
@@ -2823,7 +2898,7 @@ Download a Redmine attachment and return a usable reference to it. Works in both
 }
 ```
 
-**Returns (stdio mode** — `REDMINE_MCP_TRANSPORT=stdio`, or neither `PUBLIC_HOST` nor a non-loopback `SERVER_HOST` set):
+**Returns (stdio mode:** any stdio start, or neither a non-empty `PUBLIC_HOST` nor a non-loopback `SERVER_HOST` set):
 ```json
 {
     "file_path": "/absolute/local/path/uuid/document.pdf",
@@ -2839,8 +2914,8 @@ Download a Redmine attachment and return a usable reference to it. Works in both
 Callers distinguish the two shapes via `uri_type`: `"http"` or `"file"`. Per the #109 wrap policy, `filename` is structured metadata and is returned verbatim (not wrapped in `<insecure-content>` tags).
 
 **Mode detection (post-#105):**
-- **`REDMINE_MCP_TRANSPORT=stdio`** always selects stdio mode, even with `PUBLIC_HOST` set: no HTTP server is running to serve the URL.
-- An **explicit `PUBLIC_HOST`** (any value, including `localhost` / `127.0.0.1`) selects HTTP mode. This is the correct behavior for Docker port-forwarded deployments where `localhost` on the host actually does reach the container's HTTP server.
+- **Any stdio start** (`REDMINE_MCP_TRANSPORT=stdio`, or a run that chose stdio itself, such as a bare `mcp.run()`) always selects stdio mode, even with `PUBLIC_HOST` set: no HTTP server is running to serve the URL.
+- A **non-empty `PUBLIC_HOST`** (any value, including `localhost` / `127.0.0.1`; surrounding spaces are stripped, and an empty value counts as unset) selects HTTP mode. This is the correct behavior for Docker port-forwarded deployments where `localhost` on the host actually does reach the container's HTTP server.
 - Otherwise, `SERVER_HOST` is consulted; non-loopback values promote to HTTP mode. Loopback values (`localhost`, `127.0.0.1`, `0.0.0.0`) keep stdio mode because `SERVER_HOST` is the bind address and `0.0.0.0` is not a reachable URL host.
 - Otherwise stdio mode is used and `file_path` is returned.
 - Port is resolved via `PUBLIC_PORT` → `SERVER_PORT` → `8000`.
@@ -3274,7 +3349,7 @@ manage_contact(action="remove_from_project", contact_id=42, project_id="support"
 ```
 
 **Notes:**
-- `list` and `get` are allowed in read-only mode; `create`, `update`, `delete`, `assign_to_project`, and `remove_from_project` are blocked when `REDMINE_MCP_READ_ONLY=true`.
+- `list` and `get` are allowed in read-only mode; `create`, `update`, `delete`, `assign_to_project`, and `remove_from_project` are blocked when `REDMINE_MCP_READ_ONLY=true`. `delete` alone is also blocked when `REDMINE_MCP_DISABLE_DELETE=true`.
 - **Pagination metadata.** `total` is the `total_count` the contacts response carries alongside the collection itself, so it costs no extra request and a truncated read is visible without paging until an empty page comes back. The CRM plugin renders it: `app/views/contacts/index.api.rsb` wraps the array in `api_meta(:total_count => @contacts_count, :offset => @offset, :limit => @limit)` (confirmed on 4.4.5 Pro).
 - **`has_next` is measured, not guessed.** A further page exists when `offset + limit` is below the total, rather than when "the page came back full", so a collection whose size is an exact multiple of the page size is not reported as having one more page than it has. `list_redmine_issues` still infers `has_next` from a full page and can be wrong on that boundary.
 - **`total` is `null` when no reported total measures the collection being paged.** Read it as "not reported", never as a number. Two cases produce it. A build that renders no `total_count` at all is one. The other is `search`: `ContactsController#index` counts with `@query.object_count`, which applies the query filters but *not* `params[:search]` -- `ContactQuery` registers no `search` filter -- while the rows come from `results_scope(:search => ...)`. The reported total therefore describes the collection before the search, so it is not offered as this page's total. Every other narrowing parameter this tool sends (`project_id`, `tags`, `assigned_to_id`, `author_id` and the Pro attribute filters) *is* a registered filter, so those narrow the count too and `total` stays exact. Whenever `total` is `null`, `has_next` falls back to the full-page inference rather than going `null` too, because a `null` is falsy and a caller testing it would stop mid-collection.
@@ -3347,7 +3422,7 @@ manage_deal(action="delete", deal_id=9)
 ```
 
 **Notes:**
-- `list` and `get` are allowed in read-only mode; `create`, `update`, and `delete` are blocked when `REDMINE_MCP_READ_ONLY=true`.
+- `list` and `get` are allowed in read-only mode; `create`, `update`, and `delete` are blocked when `REDMINE_MCP_READ_ONLY=true`. `delete` alone is also blocked when `REDMINE_MCP_DISABLE_DELETE=true`.
 - **`list` returns only OPEN deals unless you ask for more.** `DealQuery` seeds itself with a `status_id` filter on operator `o`, the same default `/issues.json` applies, so won and lost deals are absent from an unfiltered call. Pass `status_id="*"` for all statuses, `"c"` for won and lost, or a numeric id for one status — `status_id` is a `:list_status` filter, so Redmine accepts those operators alongside a plain id.
 - **All five actions require `view_deals`.** `deals#index` is excluded from `before_action :authorize` but then runs `find_optional_project`, whose Redmine implementation calls `authorize_global`, so it is authorized too — a caller without the permission gets a permission error, not an empty list. `Deal.visible` narrows what a permitted caller sees; it does not substitute for the check.
 - **`price` is sent as a string.** The plugin parses it with `String#gsub!` against the instance's configured thousands and decimal separators, so a JSON number raises `NoMethodError` server-side. Pass an unformatted value such as `"1500.5"`; pre-formatted input is reinterpreted per those settings.
@@ -3654,11 +3729,13 @@ Return the MCP server's version, enabled-feature flags, and the identity of the 
 **Returns:**
 - `server_version` (string): the deployed package version (from `importlib.metadata`). The literal `"0.0.0+unknown"` when the package metadata is unavailable (rare; source-tree runs without an editable install).
 - `read_only_mode` (boolean): whether `REDMINE_MCP_READ_ONLY` is enabled. When `True`, all write tools refuse with the standard read-only error.
+- `delete_disabled` (boolean): whether `REDMINE_MCP_DISABLE_DELETE` is enabled. When `True`, deletes refuse with `code: "DELETE_DISABLED"` (see [No-Delete Mode](#no-delete-mode)).
 - `auth_mode` (string): `"oauth"` or `"legacy"`.
-- `current_user` (dict or null): `{id, login, name}` for the authenticated Redmine user behind the configured API key. `null` when the server cannot reach Redmine (check `/health` for connectivity status). Use this to confirm who `assigned_to_id="me"` resolves to, which matters when a shared or robot API key is in use.
+- `current_user` (dict or null): `{id, login, name}` for the Redmine user this call runs as: the configured account in `legacy` mode, the caller in the per-user modes. `null` when the server cannot reach Redmine (check `/health` for connectivity status). Use this to confirm who `assigned_to_id="me"` resolves to, which matters when a shared or robot API key is in use.
 - `plugin_flags` (dict): which plugin-gated tool families are enabled. Keys: `agile`, `checklists`, `products`, `orders`, `crm`, `deals`, `dmsf`, `helpdesk`, `helpdesk_tickets`, `tags`, plus one per family registered by an [extension](extensions.md). `True` means the family's tools are listed and routable and will reach the underlying plugin endpoints (for `tags`, that `get_redmine_issue` returns a `tags` array); `False` means they are hidden from `tools/list` (calling them by name returns "Unknown tool"), except for `agile` and `tags`, which only add fields to core tools and are never hidden (for `tags`, the field is simply omitted).
 - `text_formatting` (string): the markup Redmine renders notes, descriptions, wiki pages and news with: `textile`, `markdown`, `common_mark`, `none`, or `unknown` when it could not be determined. With `unknown`, write plain text. The text-writing tools' descriptions carry the matching syntax rules.
 - `text_formatting_source` (string): `env` (set by `REDMINE_TEXT_FORMATTING`), `detected` (read once from an issue page), or `unknown`.
+- `scope_hint` (string, present only when it applies): in the `oauth` and `oauth-proxy` modes, when the token holds only Redmine's default scopes (`view_project`, `search_project`, `view_members`). A client that requests no scopes gets exactly those and sees only a few tools; the hint says to configure the client to request the scopes in `scopes_supported` and sign in again. The same sentence is added to the `hint` of an `INSUFFICIENT_SCOPE` error.
 
 The response intentionally excludes credentials, internal hostnames, file-system paths, and any other operator config that a caller doesn't need to know to choose its call shape. Only flags that change *call shape* are surfaced.
 
@@ -3686,4 +3763,4 @@ The response intentionally excludes credentials, internal hostnames, file-system
 - Before re-probing a recently-shipped fix to confirm the deployment has caught up.
 - Before relying on a plugin-gated tool (`manage_contact`, `manage_product`, `manage_document`, `get_checklist`, etc.) — `plugin_flags` tells you whether the call will succeed or return "feature disabled".
 - Before adapting to `auth_mode` if your caller has different code paths for OAuth vs legacy.
-- When `list_redmine_issues(assigned_to_id="me")` returns unexpectedly empty results: `current_user` shows the identity behind the configured API key, which may be a shared or robot account rather than the human operator.
+- When `list_redmine_issues(assigned_to_id="me")` returns unexpectedly empty results: `current_user` shows the identity the call runs as, which in `legacy` mode may be a shared or robot account rather than the human operator.

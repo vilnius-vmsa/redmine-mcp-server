@@ -9,6 +9,7 @@ from redminelib.exceptions import (
     ConflictError,
     ForbiddenError,
     HTTPProtocolError,
+    ImpersonateError,
     ResourceNotFoundError,
     ServerError,
     UnknownError,
@@ -49,6 +50,12 @@ _READ_ONLY_ERROR = {
     "error": "This server is in read-only mode (REDMINE_MCP_READ_ONLY=true). "
     "Write operations are disabled.",
     "code": "READ_ONLY",
+}
+
+_DELETE_DISABLED_ERROR = {
+    "error": "Deletes are disabled on this server "
+    "(REDMINE_MCP_DISABLE_DELETE=true). Reads, creates and updates still work.",
+    "code": "DELETE_DISABLED",
 }
 
 
@@ -137,6 +144,19 @@ def _handle_redmine_error(
 
     if isinstance(e, PerUserAuthError):
         return {"error": e.message, "code": "PER_USER_AUTH"}
+
+    # Redmine answers 412 when X-Redmine-Switch-User names a login that does
+    # not exist or is not active (trusted-header mode).
+    if isinstance(e, ImpersonateError):
+        logger.warning(f"Redmine refused to switch user during {operation}")
+        return {
+            "error": (
+                "Redmine refused to run this request as the user named by the "
+                "authenticating proxy: that login does not exist in Redmine or "
+                "the account is not active."
+            ),
+            "code": "PER_USER_AUTH",
+        }
 
     # Check SSLError BEFORE ConnectionError (SSLError inherits from ConnectionError)
     if isinstance(e, RequestsSSLError):

@@ -44,7 +44,9 @@ from ._mount import (  # noqa: E402
 logger = logging.getLogger(__name__)
 
 from ._env import get_extension_modules, get_transport  # noqa: E402
+from ._address_visibility import apply_address_visibility  # noqa: E402
 from ._plugin_visibility import apply_plugin_visibility, plugin_tag  # noqa: E402
+from ._delete_guard_middleware import DeleteGuardMiddleware  # noqa: E402
 from ._tool_allow_list import (  # noqa: E402
     _TOOL_KEY_PREFIX,
     build_tool_allow_list,
@@ -297,6 +299,10 @@ if _hidden:
         ", ".join(_hidden),
     )
 
+# Hide create_upload_ticket when there is no address to POST a file to
+# (#480). The stdio hook in server.py repeats this for any stdio start.
+ADDRESS_VISIBLE = apply_address_visibility(mcp)
+
 # Narrow the surface to REDMINE_MCP_ALLOW_TOOLS, if configured. Middleware
 # rather than a visibility pass, so it filters whatever list the framework
 # hands it and cannot widen the surface if FastMCP moves its internals.
@@ -309,6 +315,11 @@ if TOOL_ALLOW_LIST is not None:
         len(TOOL_ALLOW_LIST.allowed),
         ", ".join(sorted(TOOL_ALLOW_LIST.allowed)),
     )
+
+# No-delete mode also covers deletes that ride on an ordinary write
+# (deleted_attachment_ids, nested _destroy). Always registered: the flag is
+# read per call, like REDMINE_MCP_READ_ONLY.
+mcp.add_middleware(DeleteGuardMiddleware())
 
 REDMINE_AUTH_MODE = os.environ.get("REDMINE_AUTH_MODE", "legacy").lower()
 AUTHENTICATED_AUTH_MODES = {"oauth", "oauth-proxy", "api-key-login"}
@@ -371,6 +382,18 @@ def build_app():
         from ._per_user import assert_startup_attestation
 
         assert_startup_attestation()
+    elif REDMINE_AUTH_MODE == "trusted-header":
+        from starlette.middleware import Middleware
+        from ._trusted_header import (
+            TrustedHeaderMiddleware,
+            assert_startup_requirements,
+        )
+
+        assert_startup_requirements()
+        return mcp.http_app(
+            stateless_http=True,
+            middleware=[Middleware(TrustedHeaderMiddleware)],
+        )
 
     if REDMINE_AUTH_MODE in AUTHENTICATED_AUTH_MODES and AUTH_PROVIDER is not None:
         return build_authenticated_app(mcp, AUTH_PROVIDER)

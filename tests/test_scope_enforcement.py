@@ -8,10 +8,15 @@ from fastmcp import Client, FastMCP
 
 import redmine_mcp_server._scope_middleware as scope_mw
 from redmine_mcp_server._env import _is_scope_enforcement_enabled
-from redmine_mcp_server._scope_middleware import ScopeEnforcementMiddleware
+from redmine_mcp_server._scope_middleware import (
+    ScopeEnforcementMiddleware,
+    _denial_payload,
+)
 from redmine_mcp_server.oauth_scopes import (
+    REDMINE_DEFAULT_SCOPES,
     TOOL_SCOPES,
     advertised_scopes,
+    default_scope_hint,
     scopes_for_action,
     tool_visible,
 )
@@ -176,7 +181,12 @@ def _make_server():
 
     @mcp.tool()
     async def update_redmine_issue(
-        issue_id: int, fields: dict | None = None, uploads: list | None = None
+        issue_id: int,
+        fields: dict | None = None,
+        uploads: list | None = None,
+        description_edits: list | None = None,
+        description_expected_sha256: str | None = None,
+        description_upload_id: str | None = None,
     ) -> dict:
         return {"updated": issue_id}
 
@@ -189,7 +199,9 @@ def _make_server():
         return {"action": action}
 
     @mcp.tool()
-    async def manage_issue_note(action: str, journal_id: int = 0) -> dict:
+    async def manage_issue_note(
+        action: str, journal_id: int = 0, private_notes: bool | None = None
+    ) -> dict:
         return {"action": action, "journal_id": journal_id}
 
     @mcp.tool()
@@ -382,6 +394,80 @@ class TestNotesOnlyCarveOut:
         assert "edit_issues" in payload["error"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            {"description_edits": [{"find": "a", "replace": "b"}]},
+            {"description_edits": []},
+            {"description_upload_id": "abc"},
+        ],
+        ids=["description_edits", "empty_description_edits", "description_upload_id"],
+    )
+    async def test_notes_with_description_write_require_edit_issues(
+        self, scoped_token, extra
+    ):
+        # A note must not carry a description change past the commenter
+        # carve-out: these parameters set the description in the tool body.
+        scoped_token(["add_issue_notes"])
+        async with Client(_make_server()) as client:
+            result = await client.call_tool(
+                "update_redmine_issue",
+                {"issue_id": 1, "fields": {"notes": "hi"}, **extra},
+                raise_on_error=False,
+            )
+        payload = json.loads(result.content[0].text)
+        assert payload["code"] == "INSUFFICIENT_SCOPE"
+        assert "edit_issues" in payload["error"]
+
+    @pytest.mark.asyncio
+    async def test_private_note_requires_set_notes_private(self, scoped_token):
+        scoped_token(["add_issue_notes"])
+        async with Client(_make_server()) as client:
+            result = await client.call_tool(
+                "update_redmine_issue",
+                {"issue_id": 1, "fields": {"notes": "hi", "private_notes": True}},
+                raise_on_error=False,
+            )
+        payload = json.loads(result.content[0].text)
+        assert payload["code"] == "INSUFFICIENT_SCOPE"
+        assert "set_notes_private" in payload["error"]
+
+    @pytest.mark.asyncio
+    async def test_private_note_allowed_with_set_notes_private(self, scoped_token):
+        scoped_token(["add_issue_notes", "set_notes_private"])
+        async with Client(_make_server()) as client:
+            result = await client.call_tool(
+                "update_redmine_issue",
+                {"issue_id": 1, "fields": {"notes": "hi", "private_notes": True}},
+            )
+        assert result.structured_content == {"updated": 1}
+
+    @pytest.mark.asyncio
+    async def test_public_note_flag_needs_no_extra_scope(self, scoped_token):
+        scoped_token(["add_issue_notes"])
+        async with Client(_make_server()) as client:
+            result = await client.call_tool(
+                "update_redmine_issue",
+                {"issue_id": 1, "fields": {"notes": "hi", "private_notes": False}},
+            )
+        assert result.structured_content == {"updated": 1}
+
+    @pytest.mark.asyncio
+    async def test_edit_with_private_notes_requires_set_notes_private(
+        self, scoped_token
+    ):
+        scoped_token(["edit_issues"])
+        async with Client(_make_server()) as client:
+            result = await client.call_tool(
+                "update_redmine_issue",
+                {"issue_id": 1, "fields": {"subject": "x", "private_notes": True}},
+                raise_on_error=False,
+            )
+        payload = json.loads(result.content[0].text)
+        assert payload["code"] == "INSUFFICIENT_SCOPE"
+        assert "set_notes_private" in payload["error"]
+
+    @pytest.mark.asyncio
     async def test_notes_only_denied_for_edit_issues_only_token(self, scoped_token):
         # Mirrors Redmine: edit_issues alone cannot add notes.
         scoped_token(["edit_issues"])
@@ -445,6 +531,36 @@ class TestOwnNoteEditCarveOut:
         payload = json.loads(result.content[0].text)
         assert payload["code"] == "INSUFFICIENT_SCOPE"
         assert "set_notes_private" in payload["error"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("scopes", [["edit_issue_notes"], ["edit_own_issue_notes"]])
+    @pytest.mark.parametrize("flag", [True, False])
+    async def test_edit_changing_privacy_requires_set_notes_private(
+        self, scoped_token, scopes, flag
+    ):
+        # Either value changes who can see the note.
+        scoped_token(scopes)
+        async with Client(_make_server()) as client:
+            result = await client.call_tool(
+                "manage_issue_note",
+                {"action": "edit", "journal_id": 7, "private_notes": flag},
+                raise_on_error=False,
+            )
+        payload = json.loads(result.content[0].text)
+        assert payload["code"] == "INSUFFICIENT_SCOPE"
+        assert "set_notes_private" in payload["error"]
+
+    @pytest.mark.asyncio
+    async def test_edit_changing_privacy_allowed_with_set_notes_private(
+        self, scoped_token
+    ):
+        scoped_token(["edit_own_issue_notes", "set_notes_private"])
+        async with Client(_make_server()) as client:
+            result = await client.call_tool(
+                "manage_issue_note",
+                {"action": "edit", "journal_id": 7, "private_notes": True},
+            )
+        assert result.structured_content == {"action": "edit", "journal_id": 7}
 
     @pytest.mark.asyncio
     async def test_list_tools_visible_with_own_scope_only(self, scoped_token):
@@ -525,3 +641,51 @@ class TestServerWiring:
         names = self._middlewares(instance)
         assert "ScopeEnforcementMiddleware" not in names
         assert any("scope enforcement" in r.message.lower() for r in caplog.records)
+
+
+HINT_TEXT = (
+    "This token has only Redmine's default scopes. If your client did not "
+    "request any scopes, configure it to request the ones this server lists "
+    "in scopes_supported, then sign in again."
+)
+
+
+class TestDefaultScopeHint:
+    """A token holding only Redmine's defaults is explained, in OAuth modes."""
+
+    @pytest.mark.parametrize("mode", ["oauth", "oauth-proxy"])
+    @pytest.mark.parametrize(
+        "granted",
+        [{"view_project", "search_project", "view_members"}, {"view_project"}],
+    )
+    def test_hint_for_default_scopes(self, mode, granted):
+        assert default_scope_hint(granted, mode) == HINT_TEXT
+
+    @pytest.mark.parametrize(
+        "mode,granted",
+        [
+            ("oauth-proxy", {"view_project", "view_issues"}),
+            ("oauth-proxy", set()),
+            ("api-key-login", {"view_project"}),
+            ("legacy", {"view_project"}),
+        ],
+    )
+    def test_no_hint(self, mode, granted):
+        assert default_scope_hint(granted, mode) is None
+
+    def test_constant_is_redmines_public_permissions(self):
+        assert REDMINE_DEFAULT_SCOPES == {
+            "view_project",
+            "search_project",
+            "view_members",
+        }
+
+    def test_denial_hint_carries_sentence(self, monkeypatch):
+        monkeypatch.setenv("REDMINE_AUTH_MODE", "oauth-proxy")
+        payload = _denial_payload(frozenset({"view_issues"}), {"view_project"})
+        assert payload["hint"].endswith(HINT_TEXT)
+
+    def test_denial_hint_without_sentence(self, monkeypatch):
+        monkeypatch.setenv("REDMINE_AUTH_MODE", "oauth-proxy")
+        payload = _denial_payload(frozenset({"add_issues"}), {"view_issues"})
+        assert HINT_TEXT not in payload["hint"]

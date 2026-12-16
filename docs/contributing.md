@@ -100,7 +100,7 @@ Tools live under `src/redmine_mcp_server/tools/`, one file per Redmine resource;
 | `apps/project_dashboard.py` | Interactive project dashboard MCP App (2 tools) |
 | `apps/project_timeline.py` | Interactive project timeline (Gantt) MCP App (2 tools) |
 
-Total: **53 core MCP tools** always registered, **16 plugin-gated** tools registered with a family tag and listed only when their `REDMINE_*_ENABLED` flag is set (69 with every plugin on), **plus 1 admin-gated** (`cleanup_attachment_files`, enabled by `REDMINE_MCP_EXPOSE_ADMIN_TOOLS=true`) for a maximum of 70.
+Total: **53 core MCP tools** always registered, **16 plugin-gated** tools registered with a family tag and listed only when their `REDMINE_*_ENABLED` flag is set (69 with every plugin on), **plus 1 admin-gated** (`cleanup_attachment_files`, enabled by `REDMINE_MCP_EXPOSE_ADMIN_TOOLS=true`) for a maximum of 70. One core tool, `create_upload_ticket`, carries the `needs-public-url` tag and is listed only when the server has an HTTP address (`_address_visibility.py`, plus a stdio hook on the server class).
 
 Each `tools/<resource>.py` also owns its resource-specific serializers (`_X_to_dict` helpers).
 
@@ -110,8 +110,8 @@ Cross-cutting utilities live as flat private modules:
 
 | Module | Responsibility |
 |---|---|
-| `_client.py` | Redmine connection (legacy, `legacy-per-user`, `oauth`, `oauth-proxy`, and `api-key-login`), module-level config, logger |
-| `_errors.py` | `_handle_redmine_error`, `_scrub_error_message`, `_READ_ONLY_ERROR` |
+| `_client.py` | Redmine connection (legacy, `legacy-per-user`, `oauth`, `oauth-proxy`, `api-key-login`, and `trusted-header`), module-level config, logger |
+| `_errors.py` | `_handle_redmine_error`, `_scrub_error_message`, `_READ_ONLY_ERROR`, `_DELETE_DISABLED_ERROR` |
 | `_validation.py` | Input validators (`_is_positive_int`, `_is_valid_project_id`, `_validate_hours`) |
 | `_serialization.py` | `wrap_insecure_content`, `_safe_isoformat`, `_iter_capped`, `_named_ref`, `_coerce_json_safe`, `_normalize_csv_list` |
 | `_env.py` | Environment accessors: read-only / plugin flags (`_is_read_only_mode`, `_is_*_enabled`), secret resolution with Docker/Kubernetes `*_FILE` support (`get_secret`, `get_required`, `get_required_secret`), `require_introspection_credentials`, `get_allowed_client_redirect_uris` (oauth-proxy redirect-URI allowlist), `get_health_introspection_ttl_seconds`, `get_oauth_proxy_access_token_expiry_seconds` (oauth-proxy client token lifetime), `get_extension_modules` (parses `REDMINE_MCP_EXTENSIONS`), `get_transport` (parses `REDMINE_MCP_TRANSPORT`) |
@@ -125,6 +125,7 @@ Cross-cutting utilities live as flat private modules:
 | `_oauth_proxy.py` | `build_oauth_proxy()` factory: a FastMCP `OAuthProxy` backed by `IntrospectionTokenVerifier`, proxying `/authorize`, `/token`, and `/revoke` to Doorkeeper with external consent and a loopback-default redirect-URI allowlist. Used by `oauth-proxy` mode. |
 | `_api_key_login.py` | `api-key-login` mode: `ApiKeyLoginProvider` (an `OAuthProvider` subclass that is its own authorization server), the encrypted binding store and its factory `build_api_key_login()`, refresh-time key revalidation, and `BindingRevocationMiddleware` (revokes a binding when Redmine answers 401). |
 | `_api_key_login_routes.py` | `api-key-login` mode: the `GET`/`POST /login` page that collects a user's API key, its browser-binding cookie, and the login rate limit. |
+| `_trusted_header.py` | `trusted-header` mode: reads the Redmine login from the proxy's header (or resolves an email address to a login), and confirms at startup and once per request that `REDMINE_API_KEY` belongs to an administrator. |
 | `_mount.py` | Public base-URL helpers (`mcp_base_url`, `mcp_path_for_http_app`, `mcp_mount_prefix`) for serving the authenticated app behind `REDMINE_MCP_BASE_URL`. |
 | `_tool_error_middleware.py` | FastMCP middleware that surfaces tool-validation errors with a clean payload. |
 | `oauth_scopes.py` | `READ_SCOPES` / `WRITE_SCOPES` inventory + `advertised_scopes()` used by both the protected-resource and AS-metadata discovery documents. |
@@ -222,9 +223,12 @@ async def manage_widget(action: str, project_id=None, name=None):
 
 The decorator handles:
 - Action validation (returns `{"error": "Invalid action ..."}` on bad input)
-- Read-only guard for `WRITE` actions (returns `_READ_ONLY_ERROR` if env enables read-only mode)
-- `_ensure_cleanup_started()` for `WRITE` actions
+- Read-only guard for `WRITE` and `DELETE` actions (returns `_READ_ONLY_ERROR` if env enables read-only mode)
+- No-delete guard for `DELETE` actions (returns `_DELETE_DISABLED_ERROR` if `REDMINE_MCP_DISABLE_DELETE` is on)
+- `_ensure_cleanup_started()` for `WRITE` and `DELETE` actions
 - Routing to the per-action handler
+
+Tag an action that destroys a record `ActionMode.DELETE`, not `WRITE`; a test fails if an action named `delete` is tagged anything else. Unlinking actions (`remove` a watcher or member) stay `WRITE`. A standalone delete tool checks `_is_delete_disabled()` itself, right after its read-only check.
 
 Per-action handlers stay responsible for: their own parameter validation, calling the Redmine API, and wrapping exceptions via `_handle_redmine_error`.
 
@@ -713,7 +717,7 @@ redmine-mcp-server/
 - **`_oauth_proxy.py`** (`oauth-proxy` mode): `build_oauth_proxy()` returns a FastMCP `OAuthProxy` that makes the MCP server the OAuth authorization server for clients (DCR + `/authorize` / `/token` / `/register`) and proxies upstream to Redmine/Doorkeeper, validating tokens with the same `IntrospectionTokenVerifier`. Keeps consent external (`require_authorization_consent="external"`), requires `REDMINE_MCP_JWT_SIGNING_KEY`, and restricts client redirect URIs to loopback by default (`get_allowed_client_redirect_uris()`).
 - **`tools/`**: Per-resource tool modules. Each file owns its `@mcp.tool()` definitions and resource-specific serializers (`_X_to_dict` helpers). See [Where things live](#where-things-live) earlier in this guide for the full table.
 - **Flat `_X.py` modules**: Cross-cutting helpers (`_client`, `_errors`, `_validation`, `_serialization`, `_env`, `_custom_fields`, `_ssrf`, `_cleanup`, `_http_routes`, `_decorators`, `_auth`, `_oauth_proxy`, `_api_key_login`, `_api_key_login_routes`, `_mount`, `_tool_error_middleware`). See [Where things live](#where-things-live) for responsibilities.
-- **`_client.py`**: In `oauth` and `oauth-proxy` modes, builds a per-request `Redmine(...)` from the bearer returned by `fastmcp.server.dependencies.get_access_token()`. In `api-key-login` mode, builds it from the Redmine API key bound to the access token's claims, checked before the bearer branch. In legacy mode, caches a singleton built from `REDMINE_API_KEY` or `REDMINE_USERNAME`/`REDMINE_PASSWORD`. (Pre-v2.1: validated tokens via `GET /users/current.json` through a custom `ContextVar`-based middleware; both removed in the v2.1 native-auth migration.)
+- **`_client.py`**: In `oauth` and `oauth-proxy` modes, builds a per-request `Redmine(...)` from the bearer returned by `fastmcp.server.dependencies.get_access_token()`. In `api-key-login` mode, builds it from the Redmine API key bound to the access token's claims, checked before the bearer branch. In `trusted-header` mode, also checked before the bearer branch, builds it from `REDMINE_API_KEY` with `impersonate=<login>`, the login coming from the proxy's header. In legacy mode, caches a singleton built from `REDMINE_API_KEY` or `REDMINE_USERNAME`/`REDMINE_PASSWORD`. (Pre-v2.1: validated tokens via `GET /users/current.json` through a custom `ContextVar`-based middleware; both removed in the v2.1 native-auth migration.)
 - **`oauth_scopes.py`**: Single source of truth for `scopes_supported` in the protected-resource and AS-metadata discovery documents. Filters `WRITE_SCOPES` out when `REDMINE_MCP_READ_ONLY=true`, appends the agile read scope (`view_agile_queries`) when `REDMINE_AGILE_ENABLED=true`, and the tags scopes when `REDMINE_TAGS_ENABLED=true` — `view_issue_tags` (read) always, plus `create_issue_tags`/`edit_issue_tags` (write) unless read-only.
 - **`file_manager.py`**: Attachment file storage manager (UUID-based files + metadata.json with expiry).
 

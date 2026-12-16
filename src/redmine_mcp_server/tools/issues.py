@@ -36,13 +36,19 @@ from .._custom_fields import (
     _unverified_issue_fields,
 )
 from .._decorators import ActionMode, action_dispatch
-from .._env import _is_agile_enabled, _is_read_only_mode, _is_tags_enabled
-from .._errors import _READ_ONLY_ERROR, _handle_redmine_error
+from .._env import (
+    _is_agile_enabled,
+    _is_delete_disabled,
+    _is_read_only_mode,
+    _is_tags_enabled,
+)
+from .._errors import _DELETE_DISABLED_ERROR, _READ_ONLY_ERROR, _handle_redmine_error
 from .._extension_registry import (
     extension_issue_payload_skip_keys,
     extension_issue_query_filters,
 )
 from .._offload import in_thread, offloaded
+from .._public_url import _public_base_url
 from .. import _upload_store
 from .._serialization import (
     _attachment_to_dict,
@@ -190,14 +196,25 @@ def _augment_with_agile_data(issue_id: int, result: Dict[str, Any]) -> Dict[str,
 
     Adds ``story_points``, ``agile_sprint_id``, and ``agile_position`` so callers
     can read back agile state (e.g. confirm a sprint move) from the same response.
-    A no-op when the Agile plugin is disabled, and silently omits the fields on
-    any fetch failure — same best-effort contract as ``get_redmine_issue``.
+    A no-op when the Agile plugin is disabled, and omits the fields on any
+    fetch failure, the same best-effort contract as ``get_redmine_issue``. The
+    failure is logged, though: a 403 here (commonly an OAuth token without the
+    ``view_agile_queries`` scope) otherwise reads as an issue that simply has
+    no agile data. A 404 means just that, so it stays at debug level.
     """
     if _is_agile_enabled():
         try:
             result.update(_fetch_agile_data(issue_id))
-        except Exception:
-            pass  # Silently omit agile fields on any failure
+        except ResourceNotFoundError:
+            logging.debug("No agile data for issue %s", issue_id)
+        except Exception as exc:
+            logging.warning(
+                "Could not fetch agile data for issue %s, omitting the agile "
+                "fields: %s: %s",
+                issue_id,
+                type(exc).__name__,
+                exc,
+            )
     return result
 
 
@@ -333,6 +350,12 @@ _ISSUE_QUERY_ASSOCIATIONS = frozenset(
 _ISSUE_REQUEST_PARAM_KEYS = frozenset(
     {"include", "sort", "limit", "offset", "query_id"}
 )
+
+# The AlphaNodes additional_tags plugin registers a ``tags`` filter on
+# `IssueQuery` (``tags=foo``, ``tags=foo|bar``, ``tags=!*``). It is accepted
+# only while REDMINE_TAGS_ENABLED is on: without the plugin Redmine would drop
+# it and answer with the collection unnarrowed.
+_TAGS_ISSUE_QUERY_FILTER_NAMES = frozenset({"tags"})
 _ISSUE_WINDOW_KEYS = ("limit", "offset")
 
 
@@ -364,6 +387,8 @@ def _reject_issue_filters(filters: Any) -> Optional[str]:
     # 200 with the collection unnarrowed, which reads exactly like a filter
     # that matched everything.
     registered = _ISSUE_QUERY_FILTER_NAMES | frozenset(extension_issue_query_filters())
+    if _is_tags_enabled():
+        registered |= _TAGS_ISSUE_QUERY_FILTER_NAMES
     unregistered = _reject_unregistered_filter_keys(
         {k: v for k, v in filters.items() if k not in _ISSUE_REQUEST_PARAM_KEYS},
         registered,
@@ -1451,8 +1476,10 @@ async def list_redmine_issues(
             response is a plausible superset.
             Accepted keys are the filters ``IssueQuery`` registers, plus those
             ``cf_<id>`` spellings and ``query_id`` (a saved query's id, from
-            ``list_redmine_queries``); any other key is refused, naming what it
-            objected to. Each value is one scalar -- a string, number, date or
+            ``list_redmine_queries``), plus ``tags`` when
+            ``REDMINE_TAGS_ENABLED=true`` (``{"tags": "Backend|Urgent"}`` is
+            either tag, ``"!*"`` is untagged); any other key is refused, naming
+            what it objected to. Each value is one scalar -- a string, number, date or
             datetime, never a list, a dict, ``None`` or a ``bool`` (write a
             yes/no filter as ``"1"``); ``include`` is the exception, taking a
             list. ``limit`` and ``offset`` may be passed here too -- some
@@ -1963,8 +1990,9 @@ async def create_redmine_issue(
             with ``description_upload_id``.
         description_upload_id: Take the whole description from a file staged
             with ``create_upload_ticket``, decoded as UTF-8, instead of
-            writing it out here. **The way to open an issue with a long
-            description.** At creation the text is new by definition, and a
+            writing it out here. Available when ``create_upload_ticket`` is
+            listed, and then the way to open an issue with a long
+            description. At creation the text is new by definition, and a
             long one written into this argument is produced a token at a
             time with nothing to check it against -- the same failure
             ``content_base64`` has for attachments. The staged file travels
@@ -1981,11 +2009,13 @@ async def create_redmine_issue(
             each. Every item carries exactly one content source:
 
             - ``upload_id``: a file already staged with
-              ``create_upload_ticket``. **The way to send a file that lives
-              on the caller's own machine.** The caller POSTs the bytes to
-              the ticket's ``upload_url`` in one request, so they travel
-              from disk to this server directly and are never written into
-              a tool argument.
+              ``create_upload_ticket``, when ``create_upload_ticket`` is
+              listed: then it is the way to send a file that lives on the
+              caller's own machine. The caller POSTs the bytes to the
+              ticket's ``upload_url`` in one request, so they travel from
+              disk to this server directly and are never written into a
+              tool argument. Without it, a server running on the caller's
+              machine reads the file through ``file_path``.
             - ``source_url``: an HTTP(S) URL this server downloads from.
               Preferred whenever the file is already reachable at one,
               since it spares the caller the bytes entirely.
@@ -2656,11 +2686,13 @@ async def update_redmine_issue(
             each. Every item carries exactly one content source:
 
             - ``upload_id``: a file already staged with
-              ``create_upload_ticket``. **The way to send a file that lives
-              on the caller's own machine.** The caller POSTs the bytes to
-              the ticket's ``upload_url`` in one request, so they travel
-              from disk to this server directly and are never written into
-              a tool argument.
+              ``create_upload_ticket``, when ``create_upload_ticket`` is
+              listed: then it is the way to send a file that lives on the
+              caller's own machine. The caller POSTs the bytes to the
+              ticket's ``upload_url`` in one request, so they travel from
+              disk to this server directly and are never written into a
+              tool argument. Without it, a server running on the caller's
+              machine reads the file through ``file_path``.
             - ``source_url``: an HTTP(S) URL this server downloads from.
               Preferred whenever the file is already reachable at one,
               since it spares the caller the bytes entirely.
@@ -2713,7 +2745,8 @@ async def update_redmine_issue(
             with ``create_upload_ticket``, decoded as UTF-8. For when the
             text really is all new rather than edited: the content travels
             from disk to this server instead of through the conversation.
-            Mutually exclusive with the other two ways of setting it.
+            Available when ``create_upload_ticket`` is listed. Mutually
+            exclusive with the other two ways of setting it.
     """
 
     if _is_read_only_mode():
@@ -3229,7 +3262,7 @@ def _delete_issue_relation_action(
     {
         "list": ActionMode.READ,
         "create": ActionMode.WRITE,
-        "delete": ActionMode.WRITE,
+        "delete": ActionMode.DELETE,
     }
 )
 async def manage_issue_relation(
@@ -3351,12 +3384,15 @@ async def delete_redmine_issue(
         On 404: ``{"error", "code": "NOT_FOUND", "upstream_status":
         404, "issue_id"}``.
 
-        Blocked in read-only mode (``REDMINE_MCP_READ_ONLY=true``).
+        Blocked in read-only mode (``REDMINE_MCP_READ_ONLY=true``) and in
+        no-delete mode (``REDMINE_MCP_DISABLE_DELETE=true``).
     """
     from redminelib.exceptions import ResourceNotFoundError
 
     if _is_read_only_mode():
         return dict(_READ_ONLY_ERROR)
+    if _is_delete_disabled():
+        return dict(_DELETE_DISABLED_ERROR)
     await _ensure_cleanup_started()
 
     if not _is_positive_int(issue_id):
@@ -3582,11 +3618,15 @@ def _edit_issue_note_action(
         if given
     ]
     if not sources:
+        staged = (
+            "notes_upload_id for a note staged with create_upload_ticket, "
+            if _public_base_url() is not None
+            else ""
+        )
         return {
             "error": (
-                "action 'edit' needs the new text: notes, notes_upload_id "
-                "for a note staged with create_upload_ticket, or notes_edits "
-                "to change part of a long one in place."
+                f"action 'edit' needs the new text: notes, {staged}or "
+                "notes_edits to change part of a long one in place."
             )
         }
     if len(sources) > 1:
@@ -3654,6 +3694,17 @@ def _edit_issue_note_action(
         if patch_error is not None:
             return patch_error
         notes = patched
+
+    # Redmine destroys a journal whose text is cleared when it carries no
+    # field changes, so an edit to blank text is a delete in disguise.
+    if not (notes or "").strip() and _is_delete_disabled():
+        return {
+            **_DELETE_DISABLED_ERROR,
+            "hint": (
+                "Clearing a note's text makes Redmine delete the note, so "
+                "an edit to empty text is refused while deletes are disabled."
+            ),
+        }
 
     try:
         params: Dict[str, Any] = {"notes": notes}
@@ -3739,7 +3790,8 @@ async def manage_issue_note(
             the note. Mutually exclusive with ``notes_upload_id``, and one
             of the two is required.
         notes_upload_id: Take the new note from a file staged with
-            ``create_upload_ticket``, decoded as UTF-8. **Prefer this for a
+            ``create_upload_ticket``, decoded as UTF-8. Available when
+            ``create_upload_ticket`` is listed, and then **preferred for a
             long note**: the text travels from disk to this server instead
             of being written out into this argument, which is slow for a
             long one and drops characters. The response then reports
@@ -3950,7 +4002,7 @@ def _delete_issue_category_action(
         "list": ActionMode.READ,
         "create": ActionMode.WRITE,
         "update": ActionMode.WRITE,
-        "delete": ActionMode.WRITE,
+        "delete": ActionMode.DELETE,
     }
 )
 async def manage_issue_category(
