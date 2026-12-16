@@ -42,7 +42,9 @@ check_env_file() {
 # Function to build Docker image
 build_image() {
     echo "🔨 Building Docker image..."
-    docker build -t $IMAGE_NAME:latest .
+    # Rebuild the runtime stage so its apt-get upgrade picks up current
+    # Debian security fixes instead of reusing a cached layer.
+    docker build --no-cache-filter runtime -t $IMAGE_NAME:latest .
     echo "✅ Docker image built successfully"
 }
 
