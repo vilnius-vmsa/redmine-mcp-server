@@ -1316,6 +1316,28 @@ async def test_server_info_reports_no_user_when_the_lookup_refuses():
     assert info is None
 
 
+@pytest.mark.asyncio
+async def test_server_info_lookup_failure_does_not_log_the_login(caplog):
+    """The lookup's error names the login the proxy sent; the warning that
+    get_mcp_server_info logs for it must not."""
+    from redmine_mcp_server.tools import meta
+
+    no_match = MagicMock(status_code=200)
+    no_match.json.return_value = {"users": [], "total_count": 0}
+    with (
+        _trusted_header_mode(_serving({"X-Forwarded-User": "jsmith"})),
+        patch.object(_trusted_header, "_redmine_get", return_value=no_match),
+        patch("httpx.AsyncClient", side_effect=AssertionError("admin-key call")),
+        caplog.at_level(logging.DEBUG, logger="redmine_mcp_server"),
+    ):
+        info = await meta._fetch_current_user_info()
+
+    assert info is None
+    logged = " ".join(r.getMessage() for r in caplog.records)
+    assert "could not fetch current user: PerUserAuthError" in logged
+    assert "jsmith" not in logged.lower()
+
+
 def test_one_lookup_serves_both_the_login_and_the_user():
     calls = []
     request = _request({"X-Forwarded-User": "jsmith"})

@@ -75,7 +75,16 @@ async def _fetch_current_user_info() -> Optional[Dict[str, Any]]:
                 request = _client.get_http_request()
             except RuntimeError:
                 return None
-            user = await in_thread(resolve_trusted_user, request)
+            try:
+                user = await in_thread(resolve_trusted_user, request)
+            except Exception as exc:
+                # The lookup's errors name the login or email address the
+                # proxy sent; log only the error type, never the identifier.
+                logger.warning(
+                    "get_mcp_server_info: could not fetch current user: %s",
+                    type(exc).__name__,
+                )
+                return None
             name = f"{user['firstname']} {user['lastname']}".strip()
             return {"id": user["id"], "login": user["login"], "name": name or None}
 
