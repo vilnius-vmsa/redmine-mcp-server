@@ -102,14 +102,25 @@ fix.
 - `REDMINE_MCP_DISABLE_DELETE`, `REDMINE_MCP_NOTIFY_BUDGET`,
   `REDMINE_MCP_FETCH_ALLOWED_HOSTS`, `REDMINE_USER_AGENT` and the
   `trusted-header` mode are optional and off unless configured.
-- `copy_issue` refuses `uploads` in `field_overrides`. A copy still takes the
-  source issue's attachments; attach new files to it afterwards with
-  `update_redmine_issue`.
+- The `v2.28.0` sync has one breaking change: `copy_issue` refuses `uploads`
+  in `field_overrides`. A copy still takes the source issue's attachments;
+  attach new files to it afterwards with `update_redmine_issue`.
+- The rest of that sync is additive while the new flags stay off. No tool,
+  parameter or setting was removed or renamed, and no parameter became
+  required. `get_redmine_issue`, `list_redmine_issues`,
+  `manage_redmine_version` and `update_redmine_issue` each gain one optional
+  parameter. Three results gain keys: `newest_journal_id` on
+  `get_redmine_issue`, `custom_fields` on versions, and `invoices` and
+  `finance` in the `plugin_flags` of `get_mcp_server_info`.
 - `REDMINE_MCP_REQUIRE_LAST_SEEN_JOURNAL_ID`, `REDMINE_INVOICES_ENABLED` and
   `REDMINE_FINANCE_ENABLED` are optional and off unless configured. The
-  first one breaks card moves on the triage board, which changes status
-  without `last_seen_journal_id`.
-- No new OAuth scopes are advertised unless Invoices or Finance is enabled.
+  first one refuses every `update_redmine_issue` call that leaves out
+  `last_seen_journal_id` on an issue with journal entries, and breaks card
+  moves on the triage board, which changes status without it.
+- No new OAuth scopes are advertised unless Invoices or Finance is enabled,
+  so clients need no new consent. Enabling either one advertises its scopes,
+  and consent fails for the whole list until the Redmine OAuth application
+  grants them.
   With `REDMINE_HELPDESK_TICKETS_ENABLED`, a `list_redmine_issues` call that
   uses a Helpdesk filter or `include_helpdesk_ticket` needs the
   `view_helpdesk_tickets` scope that flag already advertises.
