@@ -41,11 +41,14 @@ from ._env import (
     _is_crm_enabled,
     _is_deals_enabled,
     _is_helpdesk_enabled,
+    _is_finance_enabled,
     _is_helpdesk_tickets_enabled,
+    _is_invoices_enabled,
     _is_orders_enabled,
     _is_read_only_mode,
     _is_tags_enabled,
 )
+from ._helpdesk_filters import helpdesk_filters_in, wants_helpdesk_ticket
 from ._rails_bool import rails_true
 
 # Redmine permissions used by the read-only MCP tools.
@@ -242,6 +245,39 @@ ORDERS_READ_SCOPES: list[str] = [
     "view_orders_list",  # manage_order(action=list)
 ]
 
+# RedmineUP Invoices permissions, advertised only under
+# REDMINE_INVOICES_ENABLED. The plugin declares them in its own project module
+# (``contacts_invoices``). The write list is dropped in read-only mode.
+# ``edit_own_invoices``, ``send_invoices`` and the import permissions are not
+# advertised: the tools never need them, and a scope this list names that the
+# installed plugin version does not define fails consent for the whole list.
+INVOICES_READ_SCOPES: list[str] = [
+    "view_invoices",  # manage_invoice(action=list|get), manage_invoice_payment
+    # (action=list|get): index and show of invoices and invoice_payments
+]
+INVOICES_WRITE_SCOPES: list[str] = [
+    "add_invoices",  # manage_invoice(action=create)
+    "edit_invoices",  # manage_invoice(action=update)
+    "delete_invoices",  # manage_invoice(action=delete)
+    "edit_invoice_payments",  # manage_invoice_payment(action=create|delete)
+]
+
+# RedmineUP Finance permissions, advertised only under
+# REDMINE_FINANCE_ENABLED (project module ``finance``). Accounts have no
+# "add" permission of their own: create, update and bulk edit all check
+# ``edit_accounts``.
+FINANCE_READ_SCOPES: list[str] = [
+    "view_finances",  # manage_finance_account / manage_finance_operation
+    # (action=list|get)
+]
+FINANCE_WRITE_SCOPES: list[str] = [
+    "add_operations",  # manage_finance_operation(action=create)
+    "edit_operations",  # manage_finance_operation(action=update)
+    "delete_operations",  # manage_finance_operation(action=delete)
+    "edit_accounts",  # manage_finance_account(action=create|update)
+    "delete_accounts",  # manage_finance_account(action=delete)
+]
+
 # RedmineUP CRM note permissions, advertised when contacts or deals are
 # enabled and the server is not read-only. Reads reuse view_contacts /
 # view_deals. notes#create has no authorize filter in the plugin, so
@@ -287,7 +323,9 @@ HELPDESK_WRITE_SCOPES: list[str] = [
 # from silently dropping out of that search (the same gap noted for CRM
 # above). advertised_scopes() deduplicates against the CRM lists.
 HELPDESK_TICKETS_READ_SCOPES: list[str] = [
-    "view_helpdesk_tickets",  # manage_helpdesk_ticket(action=get|set_contact)
+    # manage_helpdesk_ticket(action=get|set_contact), and the Helpdesk filters
+    # and ticket data of list_redmine_issues
+    "view_helpdesk_tickets",
     "view_contacts",  # manage_helpdesk_ticket(action=set_contact|create) lookup
     "view_private_contacts",  # same lookup, private contacts
 ]
@@ -328,7 +366,11 @@ def advertised_scopes() -> list[str]:
     :data:`HELPDESK_TICKETS_WRITE_SCOPES` follow the deals shape under
     ``REDMINE_HELPDESK_TICKETS_ENABLED``. :data:`ORDERS_READ_SCOPES` are
     appended under ``REDMINE_ORDERS_ENABLED`` in both modes; ``manage_order``
-    has no write action, so there is no write list. Extensions registered through
+    has no write action, so there is no write list.
+    :data:`INVOICES_READ_SCOPES` and :data:`INVOICES_WRITE_SCOPES` follow the
+    deals shape under ``REDMINE_INVOICES_ENABLED``, and
+    :data:`FINANCE_READ_SCOPES` and :data:`FINANCE_WRITE_SCOPES` under
+    ``REDMINE_FINANCE_ENABLED``. Extensions registered through
     :mod:`.extensions` append their own lists last, under the same
     enabled/read-only rule, which is where a
     permission an in-house plugin declares for itself enters the list.
@@ -365,6 +407,14 @@ def advertised_scopes() -> list[str]:
             scopes += list(HELPDESK_TICKETS_WRITE_SCOPES)
     if _is_orders_enabled():
         scopes += list(ORDERS_READ_SCOPES)
+    if _is_invoices_enabled():
+        scopes += list(INVOICES_READ_SCOPES)
+        if not _is_read_only_mode():
+            scopes += list(INVOICES_WRITE_SCOPES)
+    if _is_finance_enabled():
+        scopes += list(FINANCE_READ_SCOPES)
+        if not _is_read_only_mode():
+            scopes += list(FINANCE_WRITE_SCOPES)
 
     # Registered extensions come last, in registration order, so a stock
     # deployment -- where there are none -- gets exactly the list above.
@@ -638,6 +688,46 @@ TOOL_SCOPES: Dict[str, ToolScopeEntry] = {
         "list": frozenset({"view_orders_list"}),
         "get": frozenset({"view_orders"}),
     },
+    # RedmineUP Invoices. Each write action also lists view_invoices because
+    # the tool re-reads the invoice after every write; create also needs
+    # view_project for the project check. Advertised only under
+    # REDMINE_INVOICES_ENABLED, the flag that lists the tool.
+    "manage_invoice": {
+        "list": frozenset({"view_invoices"}),
+        "get": frozenset({"view_invoices"}),
+        "create": frozenset({"add_invoices", "view_invoices", "view_project"}),
+        "update": frozenset({"edit_invoices", "view_invoices"}),
+        "delete": frozenset({"delete_invoices", "view_invoices"}),
+    },
+    # Payments: create and delete check edit_invoice_payments; both re-read
+    # the invoice, so they also need view_invoices.
+    "manage_invoice_payment": {
+        "list": frozenset({"view_invoices"}),
+        "get": frozenset({"view_invoices"}),
+        "create": frozenset({"edit_invoice_payments", "view_invoices"}),
+        "delete": frozenset({"edit_invoice_payments", "view_invoices"}),
+    },
+    # RedmineUP Finance accounts. Writes also list view_finances (the tool
+    # re-reads after every write); create also needs view_project for the
+    # project check. Accounts have no add permission: create and update both
+    # check edit_accounts.
+    "manage_finance_account": {
+        "list": frozenset({"view_finances"}),
+        "get": frozenset({"view_finances"}),
+        "create": frozenset({"edit_accounts", "view_finances", "view_project"}),
+        "update": frozenset({"edit_accounts", "view_finances"}),
+        "delete": frozenset({"delete_accounts", "view_finances"}),
+    },
+    # RedmineUP Finance operations. Writes also list view_finances (the tool
+    # re-reads after every write); create also needs view_project for the
+    # project check.
+    "manage_finance_operation": {
+        "list": frozenset({"view_finances"}),
+        "get": frozenset({"view_finances"}),
+        "create": frozenset({"add_operations", "view_finances", "view_project"}),
+        "update": frozenset({"edit_operations", "view_finances"}),
+        "delete": frozenset({"delete_operations", "view_finances"}),
+    },
     # --- MCP Apps (read-only issue queries) ---
     "show_triage_board": frozenset({"view_issues"}),
     "get_triage_board_data": frozenset({"view_issues"}),
@@ -730,6 +820,22 @@ def _is_note_edit(tool_name: str, arguments: Optional[dict]) -> bool:
     )
 
 
+# list_redmine_issues with a Helpdesk filter or ticket data: Redmine ignores the
+# filter, and refuses the data, for a token without this scope. Asked for only
+# on the calls that need it.
+_HELPDESK_ISSUE_LIST_SCOPES = frozenset({"view_helpdesk_tickets"})
+
+
+def _reads_helpdesk_tickets(tool_name: str, arguments: Optional[dict]) -> bool:
+    if tool_name != "list_redmine_issues" or not _is_helpdesk_tickets_enabled():
+        return False
+    args = arguments or {}
+    if wants_helpdesk_ticket(args.get("include_helpdesk_ticket"), args.get("fields")):
+        return True
+    filters = args.get("filters")
+    return isinstance(filters, dict) and bool(helpdesk_filters_in(filters))
+
+
 def required_scopes_for_call(
     tool_name: str,
     entry: ToolScopeEntry,
@@ -757,6 +863,8 @@ def _base_scopes_for_call(
     if tool_name == "update_redmine_issue" and _is_notes_only_update(arguments):
         return _NOTES_ONLY_SCOPES
     required = scopes_for_action(entry, arguments)
+    if required is not None and _reads_helpdesk_tickets(tool_name, arguments):
+        return required | _HELPDESK_ISSUE_LIST_SCOPES
     if (
         required is not None
         and token_scopes is not None
