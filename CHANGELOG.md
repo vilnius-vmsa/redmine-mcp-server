@@ -23,8 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   installs the fixes published by then.
 
 ### Fixed
-Fork patches to upstream `v2.26.0` code, to be reported upstream and dropped
-once a sync brings the same fix.
+Fork patches to upstream code, written against `v2.26.0` and still needed on
+`v2.28.0`, to be reported upstream and dropped once a sync brings the same
+fix.
 - No-delete mode reads a nested `_destroy` flag the way Rails does: only
   Rails' false values (`false`, `0`, `f`, `off` and their listed spellings),
   blank and null leave a record alone. Values such as `"False"` and float
@@ -40,6 +41,18 @@ once a sync brings the same fix.
   the user lookup fails, not the login or email address in the error.
 
 ### Upstream synchronization
+- Integrated upstream `v2.28.0` (with `v2.27.0`) into the fork's
+  `update/upstream-v2.28.0` branch. This brings upstream's fix for the
+  `copy_issue` file read through `uploads` in `field_overrides`, the
+  `last_seen_journal_id` guard on `update_redmine_issue`, `allowed_statuses`
+  on `get_redmine_issue`, the Helpdesk filters and ticket data on
+  `list_redmine_issues`, custom fields on versions, and the RedmineUP
+  Invoices and Finance tools, with their tests.
+- Took upstream's lockfile for that release: docutils 0.23.2
+  (CVE-2026-144963, CVE-2026-144966), fastmcp 4.2.10, starlette 1.11.2,
+  uvicorn 0.58.0, urllib3 2.8.1 and python-multipart 0.0.37. The fork's
+  dependency floors are unchanged, and the strict dependency audit reports
+  no known vulnerabilities.
 - Integrated upstream `v2.26.0` (with `v2.24.0` and `v2.25.0`) into the
   fork's `update/upstream-v2.26.0` branch. This brings the `trusted-header`
   auth mode, no-delete mode, the cross-issue notification budget, the
@@ -89,8 +102,126 @@ once a sync brings the same fix.
 - `REDMINE_MCP_DISABLE_DELETE`, `REDMINE_MCP_NOTIFY_BUDGET`,
   `REDMINE_MCP_FETCH_ALLOWED_HOSTS`, `REDMINE_USER_AGENT` and the
   `trusted-header` mode are optional and off unless configured.
+- `copy_issue` refuses `uploads` in `field_overrides`. A copy still takes the
+  source issue's attachments; attach new files to it afterwards with
+  `update_redmine_issue`.
+- `REDMINE_MCP_REQUIRE_LAST_SEEN_JOURNAL_ID`, `REDMINE_INVOICES_ENABLED` and
+  `REDMINE_FINANCE_ENABLED` are optional and off unless configured. The
+  first one breaks card moves on the triage board, which changes status
+  without `last_seen_journal_id`.
+- No new OAuth scopes are advertised unless Invoices or Finance is enabled.
+  With `REDMINE_HELPDESK_TICKETS_ENABLED`, a `list_redmine_issues` call that
+  uses a Helpdesk filter or `include_helpdesk_ticket` needs the
+  `view_helpdesk_tickets` scope that flag already advertises.
 - Rebuild and smoke-test the image before promoting it; no database migration
   is required.
+
+## [2.28.0] - 2026-12-26
+### Added
+- `get_redmine_issue` accepts `include_allowed_statuses=true` and returns
+  `allowed_statuses` (`[{"id", "name", "is_closed"}]`), the statuses the
+  workflow lets the current user set on that issue. Until now a caller could
+  only list every status, try one, and find out afterwards that Redmine had
+  discarded it. Needs Redmine 5.0 or later; an older one gives `null`, which is
+  distinct from `[]` (the workflow allows none)
+  ([#520](https://github.com/jztan/redmine-mcp-server/issues/520)).
+- Optimistic journal guard for `update_redmine_issue`: `get_redmine_issue` now
+  returns `newest_journal_id` when journals are included, and
+  `update_redmine_issue` accepts `last_seen_journal_id` to refuse writes with
+  `STALE_JOURNAL` when the id does not match the issue's journals or newer
+  entries exist. An optional `REDMINE_MCP_REQUIRE_LAST_SEEN_JOURNAL_ID=true`
+  flag refuses writes that omit it once an issue has journals
+  ([#479](https://github.com/jztan/redmine-mcp-server/issues/479)).
+- With `REDMINE_HELPDESK_TICKETS_ENABLED=true`, `list_redmine_issues` accepts
+  the filters the RedmineUP Helpdesk plugin adds to the issue list:
+  `helpdesk_contact`, `contact_company`, `ticket_source`, `vote`,
+  `ticket_reaction_time`, `ticket_first_response_time` and
+  `ticket_resolve_time`. `customer` and `customer_company`, the names of the
+  first two before Helpdesk 4.3.1, are accepted as aliases. The filters need a
+  `project_id` and search that project only, not its subprojects. They were
+  refused as unregistered keys, so a customer's tickets could not be listed.
+  Redmine ignores these filters, and returns every issue, when the caller lacks
+  `view_helpdesk_tickets` or the project has the Helpdesk module off. The tool
+  detects that and returns an error instead, at the cost of one extra request
+  per Helpdesk filter, or two when it has to try a filter's other name, even if
+  that one is refused as well. With the flag off the keys are still refused
+  ([#522](https://github.com/jztan/redmine-mcp-server/issues/522)).
+- `list_redmine_issues` takes `include_helpdesk_ticket`, which adds a
+  `helpdesk_ticket` to each issue: the customer contact, source, vote, and the
+  reaction, first response and resolve times in seconds.
+  `manage_helpdesk_ticket(action="get")` reads one ticket at a time. Only
+  issues the caller can see are listed, and in a project where they may not
+  read tickets every issue carries an `error` instead of ticket data. Needs
+  `REDMINE_HELPDESK_TICKETS_ENABLED=true`
+  ([#522](https://github.com/jztan/redmine-mcp-server/issues/522)).
+
+### Fixed
+- Security: `copy_issue` passed `field_overrides` to python-redmine unchecked,
+  so an `uploads` entry with a `path` made the server read that file from its
+  own disk and attach it to the copied issue, outside the file roots the
+  upload path enforces. Any caller allowed to copy issues could read `.env`
+  or other users' staged uploads this way. `uploads` in `field_overrides` is
+  now refused; a copy still takes the source issue's attachments through
+  `copy_attachments`.
+
+### Contributors
+- @ucsurf, reported the `copy_issue` file read, privately
+- @mmahmed, added the statuses an issue allows to `get_redmine_issue`, and
+  Helpdesk filters and ticket data to `list_redmine_issues`
+  ([#521](https://github.com/jztan/redmine-mcp-server/pull/521),
+  [#523](https://github.com/jztan/redmine-mcp-server/pull/523)).
+- @zt90nqm, added the `last_seen_journal_id` guard to `update_redmine_issue`
+  ([#519](https://github.com/jztan/redmine-mcp-server/pull/519)).
+- @mliebischer, reported writes that went out on a stale read of the issue
+  and proposed the journal guard
+  ([#479](https://github.com/jztan/redmine-mcp-server/issues/479)).
+
+## [2.27.0] - 2026-12-20
+### Added
+- Version custom fields. `list_redmine_versions` and `manage_redmine_version`
+  now return each version's `custom_fields` (`[{"id", "name", "value"}]`),
+  which Redmine already sent but the server dropped, and
+  `manage_redmine_version` accepts `custom_fields` on `create` and `update`.
+  A value that is not a list of `{id, value}` objects is refused before it
+  reaches Redmine (which answered HTTP 500), and the ids Redmine ignores
+  without an error (unknown, not a version field, not editable by the
+  caller) are listed under `custom_fields_not_applied`
+  ([#510](https://github.com/jztan/redmine-mcp-server/issues/510)).
+- RedmineUP Invoices and Finance support, each behind its own flag.
+  `REDMINE_INVOICES_ENABLED` lists `manage_invoice` (list, get, create, update,
+  delete, with invoice lines) and `manage_invoice_payment` (list, get, create,
+  delete). `REDMINE_FINANCE_ENABLED` lists `manage_finance_account` and
+  `manage_finance_operation` (each list, get, create, update, delete). Both
+  plugins answer updates and deletes with an empty success even when they did
+  nothing, so every write re-reads the record and reports what it found. An
+  invoice update keeps the current discount, which the plugin would otherwise
+  reset to 0, and an unknown project is refused instead of filing the invoice
+  in the first invoice project. In OAuth mode each flag advertises its own
+  permissions. They need Invoices 4.4.2 (with CRM 4.5.0) and Finance 2.2.0
+  (with CRM 4.4.8). `additionals` and `additional_tags`, if installed, need
+  4.6.0 or later, which needs Redmine 7.0 or later
+  ([#498](https://github.com/jztan/redmine-mcp-server/issues/498),
+  [#506](https://github.com/jztan/redmine-mcp-server/issues/506)).
+  Invoices and operations read and write custom fields, so an instance with a
+  required invoice custom field can create invoices. `manage_finance_operation`
+  lists unapproved operations with `approved=false` or `"any"`, approves them
+  through `is_approved`, and takes a time in `operation_date`, which an update
+  confirms in the user's own time zone. A payment's invoice keeps its number,
+  also after a payment is added or deleted, an invoice update lists in
+  `updated_fields` only what the re-read confirms, and an invoice list says
+  when Paid and Canceled invoices were left out
+  ([#508](https://github.com/jztan/redmine-mcp-server/issues/508)).
+
+### Contributors
+- @maratth, added custom fields on versions
+  ([#502](https://github.com/jztan/redmine-mcp-server/pull/502)).
+- @sandrrero, requested Invoices and Finance support and tested it on their
+  own instance
+  ([#498](https://github.com/jztan/redmine-mcp-server/issues/498),
+  [#508](https://github.com/jztan/redmine-mcp-server/issues/508)).
+- @alexandermeindl, reported that `additionals` 4.6.0 and later work with
+  Invoices and Finance
+  ([#506](https://github.com/jztan/redmine-mcp-server/issues/506)).
 
 ## [2.26.0] - 2026-12-12
 ### Added
@@ -2888,6 +3019,8 @@ once a sync brings the same fix.
 - Comprehensive authentication support (username/password and API key)
 - Docker containerization support
 
+[2.28.0]: https://github.com/jztan/redmine-mcp-server/releases/tag/v2.28.0
+[2.27.0]: https://github.com/jztan/redmine-mcp-server/releases/tag/v2.27.0
 [2.26.0]: https://github.com/jztan/redmine-mcp-server/releases/tag/v2.26.0
 [2.25.0]: https://github.com/jztan/redmine-mcp-server/releases/tag/v2.25.0
 [2.24.0]: https://github.com/jztan/redmine-mcp-server/releases/tag/v2.24.0

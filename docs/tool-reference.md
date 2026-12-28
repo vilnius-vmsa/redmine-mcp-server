@@ -20,6 +20,8 @@ listed:
 | `REDMINE_CRM_NOTE_EDIT_SCOPES` | RedmineUP CRM PRO | 4.5.1 (scope names) |
 | `REDMINE_PRODUCTS_ENABLED` | RedmineUP Products | 2.2.9 |
 | `REDMINE_ORDERS_ENABLED` | RedmineUP Products | 2.2.7 |
+| `REDMINE_INVOICES_ENABLED` | RedmineUP Invoices PRO | 4.4.2 |
+| `REDMINE_FINANCE_ENABLED` | RedmineUP Finance PRO | 2.2.0 |
 | `REDMINE_TAGS_ENABLED` | AlphaNodes additional_tags | 4.4.0 |
 | (wiki macro) | redmine_drawio | 1.5.5 |
 
@@ -67,6 +69,7 @@ Codes returned for a failed Redmine request:
 | `FORBIDDEN` | Redmine answered 403: the user lacks the permission |
 | `NOT_FOUND` | Redmine answered 404; some tools also use it for a resource they looked up and did not find |
 | `CONFLICT` | Redmine answered 409: the record changed since it was read |
+| `STALE_JOURNAL` | `update_redmine_issue` refused the write because `last_seen_journal_id` was missing (when `REDMINE_MCP_REQUIRE_LAST_SEEN_JOURNAL_ID=true`), unknown, or behind newer journals on the issue |
 | `VALIDATION_FAILED` | Redmine answered 422 and rejected the submitted values |
 | `SERVER_ERROR` | Redmine answered with a 5xx status |
 | `PROTOCOL_MISMATCH` | `REDMINE_URL` uses the wrong scheme (`http` vs `https`) |
@@ -101,6 +104,8 @@ with `Email:`, so the model can put all changes to one issue into one call.
 | `manage_issue_relation` (`create`, `delete`) | yes, on both issues |
 | `create_checklist_item`, `update_checklist_item` | yes, when the RedmineUP Checklists setting that writes checklist changes to the issue history is on |
 | `send_helpdesk_email_reply` | yes, to the ticket's customer |
+| `manage_finance_operation` (`create`, `update`) | only when an administrator has switched on the Finance event `finance_account_updated` in Redmine |
+| `manage_invoice`, `manage_invoice_payment`, `manage_finance_account` | no mail found in the plugin's CRUD code, not tested live |
 | `manage_redmine_wiki_page` (`create`, `update`), `manage_redmine_news` (`create`), `upload_file` | only when an administrator has switched on that notification in Redmine, so no sentence in the description |
 | All other write tools of Redmine itself | no |
 | `manage_document` (DMSF), `manage_helpdesk_ticket`, and the CRM and Products tools | not checked yet |
@@ -320,6 +325,7 @@ instead of executing (write actions only — read actions within the same tool s
 - `manage_crm_note`: `create`, `update`, `delete` blocked; `get` allowed (also requires `REDMINE_CRM_ENABLED=true` or `REDMINE_DEALS_ENABLED=true`)
 - `manage_document` — `create`, `update` blocked; `list`, `get` allowed (also requires `REDMINE_DMSF_ENABLED=true`)
 - `manage_helpdesk_ticket`: `set_contact`, `create` blocked; `get` allowed (also requires `REDMINE_HELPDESK_TICKETS_ENABLED=true`)
+- `manage_invoice`, `manage_finance_account`, `manage_finance_operation`: `create`, `update`, `delete` blocked; `list`, `get` allowed (also require `REDMINE_INVOICES_ENABLED=true` or `REDMINE_FINANCE_ENABLED=true`). `manage_invoice_payment`: `create`, `delete` blocked; `list`, `get` allowed
 
 All read tools (`get_redmine_issue`, `list_redmine_issues`, `list_redmine_projects`, etc.) continue to work normally. `manage_order` has only read actions (`list`, `get`), so read-only mode leaves it untouched. The admin-gated `cleanup_attachment_files` tool (when registered via `REDMINE_MCP_EXPOSE_ADMIN_TOOLS=true`) is also unaffected — it performs local filesystem cleanup, not Redmine mutations.
 
@@ -733,7 +739,7 @@ List versions (roadmap milestones) for a Redmine project. Useful for discovering
 - `project_id` (integer or string, required): The project ID (numeric) or identifier (string)
 - `status_filter` (string, optional): Filter by version status. Allowed values: `open`, `locked`, `closed`. Default: all versions
 
-**Returns:** List of version dictionaries
+**Returns:** List of version dictionaries. Each carries `custom_fields`, the version's custom field values the caller may see (`[]` when there are none)
 
 **Example:**
 ```json
@@ -748,7 +754,8 @@ List versions (roadmap milestones) for a Redmine project. Useful for discovering
     "wiki_page_title": "",
     "project": {"id": 1, "name": "My Project"},
     "created_on": "2026-01-01T10:00:00",
-    "updated_on": "2026-02-01T14:30:00"
+    "updated_on": "2026-02-01T14:30:00",
+    "custom_fields": [{"id": 7, "name": "Release type", "value": "Major"}]
   }
 ]
 ```
@@ -777,9 +784,10 @@ Create, update, or delete a Redmine version (roadmap milestone).
 - `due_date` (string, optional): Due date in `YYYY-MM-DD` format
 - `sharing` (string, optional): Sharing scope. Allowed values: `none`, `descendants`, `hierarchy`, `tree`, `system`. Defaults to `none` on create
 - `wiki_page_title` (string, optional): Associated wiki page title
+- `custom_fields` (array, optional): Version custom field values, as a non-empty `[{"id": N, "value": ...}]` (a multiple field takes a list as its value). Anything else is refused with an error before the call reaches Redmine. Only custom fields of type "Versions" apply
 
 **Returns:**
-- `create`/`update`: full version dictionary (same shape as `list_redmine_versions` entries)
+- `create`/`update`: full version dictionary (same shape as `list_redmine_versions` entries). When `custom_fields` was sent and Redmine ignored some of it without an error (an unknown id, a field that is not a version field, or one the caller may not edit), the dictionary also carries `custom_fields_not_applied`, the list of those ids. The key is omitted when every value was stored
 - `delete`: `{"success": true, "version_id": ..., "message": "Version deleted successfully."}`
 - Error: `{"error": "..."}`
 
@@ -1064,11 +1072,12 @@ Retrieve detailed information about a specific Redmine issue.
 - `include_watchers` (boolean, optional): Include watcher list. Default: `false`
 - `include_relations` (boolean, optional): Include issue relations. Default: `false`. Requires only `view_issues`. Each entry is `{id, issue_id, issue_to_id, relation_type, delay}`.
 - `include_children` (boolean, optional): Include child issues. Default: `false`
+- `include_allowed_statuses` (boolean, optional): Include the statuses the workflow lets the current user set on this issue, under `allowed_statuses` as `[{id, name, is_closed}, ...]`. Default: `false`. Requires only `view_issues`. Needs Redmine 5.0+. The current status is normally in the list. `[]` means the workflow allows none, and `null` means Redmine did not report them (before 5.0). Redmine leaves closed statuses out while the issue is blocked or has open subtasks. The list reflects the workflow only: changing the status still needs permission to edit the issue.
 - `include_journal_values` (boolean, optional): Return the before/after text of field changes in full instead of by length. Default: `false` — see **Journal field changes** below.
 - `fields` (list, optional): Narrow the issue's own keys, with the same meaning `list_redmine_issues` gives it — `null`, `["*"]` and `["all"]` return everything, an unknown name is skipped rather than refused, and naming `custom_fields` or `relations` implies the matching flag. **It does not reach journals, attachments or custom fields**: those `include_*` switches stay independent and all three default to `true`, so `fields=["id", "status"]` alone still returns them. A cheap read is `fields` together with `include_journals=false`, `include_attachments=false` and `include_custom_fields=false`. `description_sha256` comes back either way, so a caller can patch a description it chose not to read.
 
 
-**Returns:** Issue dictionary with details, journals, and attachments, plus `description_sha256` — the digest of the raw description, for `update_redmine_issue`'s `description_expected_sha256`. Standard fields include `category`, `fixed_version` (target version), and `parent` (each `{id, ...}` or `None`), plus `start_date`, `due_date`, `closed_on` (ISO-8601 or `None`), `done_ratio`, `estimated_hours`, `spent_hours`, `total_estimated_hours`, `total_spent_hours` (the last two include subtasks), and `is_private`. Each is `None` when not set on the issue. When `REDMINE_AGILE_ENABLED=true`, also includes `story_points`, `agile_sprint_id`, and `agile_position` from the RedmineUP Agile plugin. Top-level keys the standard Redmine API does not define (added by a distribution or plugin, e.g. Easy Redmine's `easy_sprint` and `easy_story_points`) are passed through under `unmapped_fields`; the key is omitted when there are none. Null values are dropped, every string inside is wrapped in the same `<insecure-content-...>` boundary tags as `description` (nested ones included), and a value longer than 1000 characters once wrapped and serialized is skipped -- the cap is measured after wrapping because that is the size that reaches the client. The cap is a size rule, not a name list, so plugin rendering data such as Easy Redmine's `css_classes` still comes through when it is short enough.
+**Returns:** Issue dictionary with details, journals, and attachments, plus `description_sha256` — the digest of the raw description, for `update_redmine_issue`'s `description_expected_sha256`. When `include_journals` is `true`, also includes `newest_journal_id` (or `null` if the issue has no journals) for `update_redmine_issue`'s `last_seen_journal_id`; pass `journal_limit=1, journal_order="desc"` when only that id is needed. It is omitted when `include_journals=false` so lean reads do not fetch the full journal history. Standard fields include `category`, `fixed_version` (target version), and `parent` (each `{id, ...}` or `None`), plus `start_date`, `due_date`, `closed_on` (ISO-8601 or `None`), `done_ratio`, `estimated_hours`, `spent_hours`, `total_estimated_hours`, `total_spent_hours` (the last two include subtasks), and `is_private`. Each is `None` when not set on the issue. When `REDMINE_AGILE_ENABLED=true`, also includes `story_points`, `agile_sprint_id`, and `agile_position` from the RedmineUP Agile plugin. Top-level keys the standard Redmine API does not define (added by a distribution or plugin, e.g. Easy Redmine's `easy_sprint` and `easy_story_points`) are passed through under `unmapped_fields`; the key is omitted when there are none. Null values are dropped, every string inside is wrapped in the same `<insecure-content-...>` boundary tags as `description` (nested ones included), and a value longer than 1000 characters once wrapped and serialized is skipped -- the cap is measured after wrapping because that is the size that reaches the client. The cap is a size rule, not a name list, so plugin rendering data such as Easy Redmine's `css_classes` still comes through when it is short enough.
 
 **Journal field changes (#313):** a journal's `details` entries describe field changes as `{property, name, old_value, new_value}`. Redmine records a description edit with the **full old and new text**, so a ticket whose description is edited repeatedly carries several copies of it in its change log — on one real ticket that was 827 KB of an 879 KB response, against 4.7 KB of actual comment text. Values longer than `REDMINE_MCP_JOURNAL_VALUE_MAX_CHARS` (default 500) are therefore reported by length:
 
@@ -1165,7 +1174,7 @@ get_redmine_issue(
 **Notes:**
 - User-controlled content (`description`, journal `notes`) is wrapped in `<insecure-content-{boundary}>` boundary tags to prevent prompt injection
 - Journal pagination metadata is only included when `journal_limit` is set
-- Watchers, relations, and children default to `false` for backward compatibility
+- Watchers, relations, children, and allowed statuses default to `false` for backward compatibility
 
 ---
 
@@ -1188,6 +1197,7 @@ A call with no filter returns the open issues of every project the caller can se
 - `include_pagination_info` (boolean, optional): Return structured response with metadata. Default: `false`. `total` is Redmine's `total_count`, read off the same response the issues came from, so it costs no extra request, and `has_next` is measured from it (`offset + limit < total`) rather than inferred from a full page. When the response carries no usable total (API metadata suppressed via `nometa` or `X-Redmine-Nometa`), `total` is `null`, never an estimate, and `has_next` falls back to the full-page inference
 - `include_custom_fields` (boolean, optional): Add `custom_fields` to each issue. Default: `false` — unlike `get_redmine_issue`, which defaults to `true`, because a list page multiplies the payload
 - `include_relations` (boolean, optional): Add `relations` to each issue. Default: `false`. Each entry is `{id, issue_id, issue_to_id, relation_type, delay}`
+- `include_helpdesk_ticket` (boolean, optional): Add `helpdesk_ticket` to each issue. Default: `false`. Needs `REDMINE_HELPDESK_TICKETS_ENABLED=true`; see **Helpdesk ticket data** below
 - `filters` (object, optional): Redmine query filters, for what the signature above does not name and for forms the named parameters cannot express. Merged *after* them, so a key here overrides the parameter of the same name -- which is the point: Redmine carries a filter's operator inside its value, and the typed parameters cannot. An operator is a prefix and alternatives join with `|`, so `{"tracker_id": "56|57"}` is either tracker, `{"assigned_to_id": "!*"}` is unassigned, `"*"` is assigned to anyone, `{"priority_id": "!4"}` is "not 4". The operator sets a filter's type accepts are Redmine's own (`app/models/issue_query.rb`): `tracker_id` and `priority_id` are `:list_with_history`, `assigned_to_id` is `:list_optional_with_history`, which is what adds `*` and `!*`. An operator the type does not accept is read as a literal value rather than erroring, and a filter Redmine cannot read at all answers 200 with the collection unnarrowed -- so check a narrowed read against what was asked for. A `cf_<id>` must be an *issue* custom field, visible to the caller, with "Used as a filter" on; without that flag it is discarded silently and the response is a plausible superset. That flag is hand-toggled by an administrator and can be cleared again, so a filter that worked yesterday can widen silently today. **Accepted keys:** the filters `IssueQuery` registers (`status_id`, `tracker_id`, `priority_id`, `project_id`, `subproject_id`, `category_id`, `fixed_version_id`, `assigned_to_id`, `author_id`, `watcher_id`, `parent_id`, `child_id`, `issue_id`, `subject`, `description`, `notes`, `any_searchable`, `start_date`, `due_date`, `created_on`, `updated_on`, `closed_on`, `done_ratio`, `estimated_hours`, `spent_time`, `is_private`, `attachment`, `attachment_description`, `updated_by`, `last_updated_by`, `member_of_group`, `assigned_to_role`, `author.group`, `author.role`, `project.status`, `fixed_version.status`, `fixed_version.due_date`, and the relation names `relates`, `duplicates`, `duplicated`, `blocks`, `blocked`, `precedes`, `follows`, `copied_to`, `copied_from`), plus `cf_<id>` with its chained spellings (`cf_<id>.cf_<id>`, `cf_<id>.due_date`, `cf_<id>.status`) and the association spellings `project.cf_<id>`, `author.cf_<id>`, `assigned_to.cf_<id>` and `fixed_version.cf_<id>`. `query_id` (a saved query's id from `list_redmine_queries`), `include` and `sort` are accepted as request parameters; `limit` and `offset` are moved onto the named parameters and bounded there. Any other key is refused with an error naming that set, because a key Redmine would not read as a filter can still be read by another layer of the request (`key` is taken as the API key ahead of the header, and `uploads` is decoded by python-redmine as files to read and upload before the list request). **Accepted values:** each value is a single scalar (string, integer, float, `date` or `datetime`); lists, dicts, `None` and `bool` are refused. Write a yes/no filter as `"1"` or `"0"`. `include` may still be a list
 - `fields` (array of strings, optional): List of field names to include in results. Default: all fields
   - Available fields: `id`, `subject`, `description`, `project`, `status`, `priority`, `tracker`, `author`, `assigned_to`, `category`, `fixed_version`, `parent`, `start_date`, `due_date`, `done_ratio`, `estimated_hours`, `spent_hours`, `total_estimated_hours`, `total_spent_hours`, `is_private`, `closed_on`, `created_on`, `updated_on`, `custom_fields`, `relations`, `unmapped_fields` — `tracker` is returned by default. `unmapped_fields` holds the top-level keys the standard Redmine API does not define (distribution or plugin additions such as Easy Redmine's `easy_sprint`), and is skipped when there are none
@@ -1260,6 +1270,49 @@ list_redmine_issues(
     fields=["id", "subject", "status"]
 )
 # Returns: [{"id": 1, "subject": "Bug fix", "status": {...}}, ...]
+```
+
+**Helpdesk filters:** with `REDMINE_HELPDESK_TICKETS_ENABLED=true` and the RedmineUP Helpdesk plugin, `filters` also accepts:
+
+| Key | Matches | Values |
+| --- | --- | --- |
+| `contact_company` | the customer's company, ignoring case | `"Acme"` (exact), `"~Acme"` (contains), `"!~Acme"`, `"*"`, `"!*"` |
+| `helpdesk_contact` | the customer's contact id | `12`, `"12\|15"`, `"!12"`, `"*"`, `"!*"` |
+| `ticket_source` | 0 email, 1 web, 2 phone | `0`, `"0\|1"`, `"!0"` |
+| `vote` | 0 not good, 1 just OK, 2 awesome | `2`, `"1\|2"`, `"!0"`, `"*"`, `"!*"` |
+| `ticket_reaction_time`, `ticket_first_response_time`, `ticket_resolve_time` | the ticket metric, in **minutes** | `60`, `">=60"`, `"<=60"`, `"><30\|90"`, `"*"`, `"!*"` |
+
+- They need a `project_id` and search that project only, not its subprojects. The tool sends `subproject_id="!*"` and refuses any other `subproject_id`; to search a subproject, pass it as `project_id`.
+- `customer_company` and `customer`, the names of the first two before Helpdesk 4.3.1, are accepted as aliases. Either name works on either version.
+- Any other form is refused before a request is sent. A company name with an apostrophe needs the `~` form. In a company name the plugin reads `%` and `_` as wildcards.
+- Redmine ignores a Helpdesk filter, and returns every issue, unless the caller has `view_helpdesk_tickets` and the Helpdesk module is on where the query runs. The tool checks this with one extra request per Helpdesk filter and returns an error instead of the unfiltered list. `contact_company`, `helpdesk_contact` and their aliases cost two when Redmine ignores the name given, because the tool then tries the other name, whether that one works or is refused as well.
+- They cannot be combined with `query_id`: Redmine runs the saved query and ignores the other filters.
+- Closed tickets need `status_id="*"`, as for any other issue.
+
+```python
+list_redmine_issues(
+    project_id="support",
+    status_id="*",
+    filters={"contact_company": "Acme", "created_on": "><2026-01-01|2026-03-31"},
+)
+```
+
+**Helpdesk ticket data:** `include_helpdesk_ticket=True`, or naming `helpdesk_ticket` in `fields`, adds one of these to each issue:
+
+- For a ticket, `{contact: {id, name}, source, ticket_date, reaction_time, first_response_time, resolve_time, last_agent_response_at, last_customer_response_at, vote}`. The three times are in **seconds** (the filters above take minutes) and are `null` until the plugin computes them.
+- `null` for an issue that is not a Helpdesk ticket.
+- `{error}` for every issue, ticket or not, of a project where the caller may not read tickets: their role lacks `view_helpdesk_tickets` there, or the Helpdesk module is off. Leave these out of a count or an average instead of reading them as `null`.
+
+It costs one request per 100 issues, plus one per project among them. The message body and email addresses are left out; `manage_helpdesk_ticket(action="get")` returns them for one ticket.
+
+```python
+list_redmine_issues(
+    project_id="support",
+    status_id="*",
+    limit=100,
+    fields=["id", "subject", "helpdesk_ticket"],
+    filters={"contact_company": "Acme"},
+)
 ```
 
 ---
@@ -1527,6 +1580,8 @@ A failed edit is reported with the index of the pair that failed and leaves the 
 **Replacing a long description wholesale:** where the text really is all new rather than edited, `description_upload_id` takes it from a file staged with [`create_upload_ticket`](#create_upload_ticket), decoded as UTF-8. The content then travels from disk to the server instead of through the conversation, the same way an attachment does. This composes with how an oversized read already comes back — the client writes it to a file the caller can edit in place, and this is the way back.
 
 `description`, `description_edits` and `description_upload_id` are mutually exclusive; passing more than one is refused, naming which were given.
+
+**Guarding against unseen journal entries (#479):** pass `last_seen_journal_id` (integer, optional) with the highest journal id you have read for this issue (`get_redmine_issue`'s `newest_journal_id`, or `journal_id` returned by a previous checked update). Before writing, the tool reads the issue's journals and checks membership against the issue's actual journal ids (not a range, since ids are global and have gaps). If the value is not a journal id of this issue or any entry has a higher id, including entries written by the caller's own Redmine user, it refuses the call without writing and returns `{"error": ..., "code": "STALE_JOURNAL", "newest_journal_id": ..., "journals": [...]}` (with wrapped notes from the newest few entries; `unseen_journal_count` is included when newer or omitted-required entries exist). Private notes the caller cannot see are not checked. A note deleted or made private after the read causes one refusal; the retry succeeds using the `newest_journal_id` returned by the refusal. Set `REDMINE_MCP_REQUIRE_LAST_SEEN_JOURNAL_ID=true` (default `false`) to refuse calls that omit `last_seen_journal_id` once the issue has journal entries. When the check is active, a successful write always returns `journal_id`, plus `new_journals` (wrapped entries above `last_seen_journal_id` excluding the write's own entry) if another entry landed between read and write.
 
 **Returns:** Updated issue dictionary. When `uploads` is provided and at least one attachment succeeds, the response includes:
 - `attachments` (list): Metadata for each attached file (id, filename, filesize, content_url, etc.).
@@ -3717,6 +3772,78 @@ manage_helpdesk_ticket(
 **Acknowledgement:** RedmineUP provided evaluation copies of the Helpdesk PRO (4.3.1) and CRM PRO (4.5.0) plugins for verifying `send_helpdesk_email_reply` and `manage_helpdesk_ticket` against a real Pro instance on Redmine 6.1.1.
 
 ---
+
+## Invoices and Finance (RedmineUP Invoices and Finance plugins)
+
+Two plugin families, each behind its own flag. `manage_invoice` and `manage_invoice_payment` need the **RedmineUP Invoices** plugin (4.4.2 or later, which needs CRM 4.5.0 or later), `REDMINE_INVOICES_ENABLED=true` and the `contacts_invoices` project module. `manage_finance_account` and `manage_finance_operation` need the **RedmineUP Finance** plugin (2.2.0 or later, which needs CRM 4.4.8 or later), `REDMINE_FINANCE_ENABLED=true` and the `finance` project module. If `additionals` or `additional_tags` is installed on the same Redmine, it must be 4.6.0 or later, which needs Redmine 7.0 or later: earlier versions patch Redmine in a way that loops with these plugins and fails with `SystemStackError`.
+
+The plugins answer an update or delete with an empty `200` even when they did nothing, so every write re-reads the record and reports what it found. Free-text fields (descriptions, line descriptions, payment descriptions) are wrapped in boundary tags. In OAuth mode the scopes are listed in [oauth-setup.md](oauth-setup.md); a write action needs its own permission plus the view permission, and creating an invoice, account or operation also needs `view_project`.
+
+### `manage_invoice`
+
+List, get, create, update, or delete invoices and their lines.
+
+**Parameters:**
+- `action` (string, required): `list`, `get`, `create`, `update`, `delete`
+- `invoice_id` (integer): Required for `get`, `update`, `delete`
+- `project_id` (integer or string): `list`: restrict to a project. `create`: required; the project must be active and have the invoices module. Redmine's own fallback files an invoice with an unknown or missing project in the first invoice project, so the tool checks the project itself and refuses instead
+- `contact_id` (integer): `list`: only this contact's invoices. `create`: the invoice's contact
+- `status_id` (integer or string): `list`: `0` Estimate, `1` Draft, `2` Sent, `3` Paid, `4` Canceled, or `"o"` (open), `"c"` (closed), `"*"` (any). The plugin hides Paid and Canceled invoices unless you pass `"c"` or `"*"`, and a `list` without `status_id` says so in its `note`
+- `search` (string): `list`: free-text search
+- `limit` (integer, 1 to 100, default 100), `offset` (integer, default 0): `list` paging
+- `number`, `invoice_date` (`YYYY-MM-DD`), `due_date` (`YYYY-MM-DD`), `currency`, `description`: `create` fields
+- `lines` (list of objects): invoice lines. Allowed keys: `id`, `description`, `quantity`, `price`, `units`, `tax`, `position`, `_destroy`. On `update`, give a line's `id` to change it and `"_destroy": true` to remove it
+- `custom_fields` (list of `{"id": N, "value": ...}`): `create`: invoice custom field values; a multiple field takes a list as its value. A required invoice custom field must be set here or the create fails. The ids are in the `custom_fields` of any invoice
+- `fields` (object): `update`: the keys to change. Allowed: `number`, `subject`, `invoice_date`, `due_date`, `currency`, `description`, `discount`, `status_id`, `contact_id`, `order_number`, `custom_fields`; `project_id` is refused because an invoice does not move
+
+**Returns:**
+- `list`: `{"invoices": [...], "pagination": {...}}`, plus a `note` when the open-only default applied. List items carry no `lines`, `payments`, `discount` or `description`, because the plugin's list view omits them; use `get` for those
+- `get` and `create`: the invoice with `number`, `invoice_date`, `due_date`, `currency`, `amount`, `balance_paid` (the amount **paid**, not the amount owed), `status`, `contact`, `project`, `custom_fields`, `lines` and `payments`
+- `update`: `{"updated_fields": [...], "not_applied": [...], "invoice": {...}}` from a re-read. `updated_fields` lists only the keys the re-read confirms; a key the plugin dropped without an error (one the user may not change, or one the installed version does not have) is in `not_applied`, and one the re-read cannot confirm is in `unverified`
+- `delete`: `{"deleted": true, "invoice_id": N}` only after a re-read shows 404
+- Error: `{"error": "..."}`
+
+**Notes:**
+- **Update keeps the discount.** The plugin resets `discount` to 0 when an update leaves it out, which changes the amount. The tool reads the invoice first and resends the current value.
+- **Deleting an invoice removes its payments without callbacks**, which can leave a linked Finance operation behind.
+
+### `manage_invoice_payment`
+
+List, get, add, or delete an invoice's payments. The plugin has no payment update, so there is no `update` action.
+
+**Parameters:** `action` (`list`, `get`, `create`, `delete`); `invoice_id` (`list` filter; required for `create` and `delete`); `payment_id` (`get`, `delete`); `amount` (number above 0, `create`); `payment_date` (`YYYY-MM-DD`, required for `create`); `description` (`create`); `limit` and `offset` (`list`).
+
+**Returns:** `list` `{"payments": [...], "pagination": {...}}`; `get` one payment (its `invoice` is `{id, number}`); `create` the payment plus `invoice` (`id`, `status`, `balance_paid`); `delete` `{"deleted": true, "payment_id": N, "invoice": {...}}`.
+
+**Notes:**
+- A payment changes the invoice's status by itself: one that covers the amount sets it to Paid, and deleting it leaves the invoice Sent, not Draft. Both calls return the new state.
+- The plugin deletes by payment id and ignores the invoice id in the URL, so the tool confirms the payment belongs to `invoice_id` first and refuses otherwise.
+- Deleting needs `edit_invoice_payments`, and also `delete_operations` when the payment is linked to a Finance operation. When the plugin refuses silently the tool reports that the payment still exists.
+
+### `manage_finance_account`
+
+List, get, create, update, or delete finance accounts.
+
+**Parameters:** `action`; `account_id` (`get`, `update`, `delete`); `project_id` (`list` filter; required for `create`, the project must be active with the finance module); `name`, `currency`, `description` (`create`); `fields` (`update`, allowed keys `name`, `description`, `currency`).
+
+**Returns:** `list` `{"accounts": [...], "total_count": N}` (the plugin does not page accounts); `get` and `create` one account with `amount`, `currency` and `project`; `update` `{"updated_fields": [...], "account": {...}}`; `delete` `{"deleted": true, "account_id": N}`.
+
+**Notes:** An account's `amount` follows its operations and cannot be set. The plugin does not delete an account that still has operations and still answers success; the tool reports that the account still exists, so delete its operations first.
+
+### `manage_finance_operation`
+
+List, get, create, update, or delete income and expense operations.
+
+**Parameters:** `action`; `operation_id` (`get`, `update`, `delete`); `project_id`, `account_id`, `contact_id`, `operation_type` (`income` or `expense`), `approved` (`true`, `false` or `"any"`), `limit`, `offset` (`list` filters and paging); for `create`: `project_id`, `account_id` (an account of that project), `category_id`, `amount` (above 0), `operation_date` (`YYYY-MM-DD` or `YYYY-MM-DD HH:MM`) are required, and `income` (false books an expense; omitted means income), `contact_id`, `description`, `custom_fields` (`[{"id": N, "value": ...}]`) are optional; `fields` (`update`, allowed keys `amount`, `operation_date`, `description`, `category_id`, `income`, `contact_id`, `is_approved`, `custom_fields`; an operation cannot be moved to another account).
+
+**Returns:** `list` `{"operations": [...], "pagination": {...}}`, plus a `note` when the plugin ignored `approved`; `get` and `create` one operation (`is_income`, `is_approved`, `amount`, `currency`, `operation_date`, `category`, `account`, `author`, `custom_fields`); `update` `{"applied": [...], "not_applied": [...], "operation": {...}}`; `delete` `{"deleted": true, "operation_id": N}`.
+
+**Notes:**
+- **Redmine's REST API cannot list operation categories.** `create` needs a `category_id` you already know: read it from an existing operation's `category.id`, or from Redmine's Finance settings. An unknown category is a validation error, not a silent success.
+- **Approval.** When "operations approval" is on in the Finance settings, a new operation starts unapproved and the plugin lists only approved ones. Pass `approved=false` (or `"any"`) to see the others, and approve one with `update` and `fields={"is_approved": true}` (needs `approve_operations`). An approved operation can no longer be deleted. With approval off, every operation is approved and the plugin ignores the filter; the tool then filters the rows itself and says so in `note`.
+- An operation linked to an invoice payment accepts only an approval change; `update` reports the other keys under `not_applied`.
+- `operation_date` is a date and time, parsed in the user's time zone and returned in that zone with its offset (UTC when the user has no time zone set). `update` compares the returned wall-clock time with the value sent; if it reads back shifted by an amount a time zone could explain, `update` lists the key under `unverified` instead of `not_applied`.
+- Writes can send a notification mail when the Finance event `finance_account_updated` is enabled in Redmine's settings.
 
 ## Meta
 
